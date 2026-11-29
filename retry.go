@@ -19,7 +19,7 @@ import (
 //     GetBody-broken retry disable (hook spec §5.4.4) and the
 //     ErrRetryExhausted / ErrBodyStreamNoRetry sentinel semantics.
 //   - The attempt pipeline (runAttempt, provided by the caller) owns: the
-//     full per-attempt chain encode(HK-008) → build → HK-001 → HK-010 →
+//     full per-attempt chain encode(HK-008) → HK-001 → build → HK-010 →
 //     RoundTrip → body buffering → HK-002 → decode(HK-009) → HK-011 plus the
 //     errorOnNon2xx decision — every attempt re-runs it completely
 //     (15-eco §2.4 invariant 1: auth refresh / signature recompute rely on
@@ -29,8 +29,8 @@ import (
 //     error this loop returns is already final and wrapped (§7.4 rule 4).
 
 // executeWithRetry runs the retry main loop around the single-attempt
-// pipeline runAttempt (internal contract of M2-07; middleware.go calls it at
-// the "retry loop wraps here" anchor, M2-08).
+// pipeline runAttempt (internal contract of M2-07; middleware.go calls it
+// at the "=== Retry loop" step of the attempt pipeline, M2-08).
 //
 // ctx is the total context: the caller has already applied withTotalTimeout
 // (11-api §8.4 — the outermost layer), and the loop holds it for the whole

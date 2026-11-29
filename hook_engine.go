@@ -518,10 +518,10 @@ func (c *Client) safeCallRetryHook(ctx context.Context, h RetryHook, req *Reques
 // spec §4.1.1 HK-006 "防递归", T-13) — and the caller continues with the
 // remaining PanicHooks. The recovered value never escapes this frame, but
 // the swallow MUST still leave a diagnostic trace: the second-level guard
-// logs the panic at Error (hook spec §4.1.1 HK-006 "吞掉并记日志" — the
-// M2-03 deferred log item). index feeds the log line and the M3-05
-// observation; HK-006 is client-level only, so level is the constant
-// "client".
+// logs the panic at Error (hook spec §4.1.1 HK-006 "吞掉并记日志" — the log
+// item deferred by M2-03, since landed). index feeds the log line and the
+// dispatch observation (observeHookDispatch); HK-006 is client-level only,
+// so level is the constant "client".
 func (c *Client) safeCallPanicHook(ctx context.Context, h PanicHook, req *Request, recovered any, index int) {
 	defer func() {
 		if r := recover(); r != nil {

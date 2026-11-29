@@ -33,7 +33,7 @@ var sensitiveHeaders = map[string]struct{}{
 // logger at V(1), and debug mode implies the equivalent curl command output
 // (13-obs §5.3 "自动启用 EnableCurlOutput"). The request-level flag overrides
 // the client-level Client.SetDebug (13-obs §5.3). The setter only records the
-// switch; the engine consumes it when the debug logging is wired (M3-05).
+// switch; the engine consumes it on every attempt (middleware.go, M3-05).
 func (r *Request) SetDebug(enabled bool) *Request {
 	r.debug = enabled
 	return r
@@ -43,7 +43,8 @@ func (r *Request) SetDebug(enabled bool) *Request {
 // it can be copied for debugging (11-api §3.8). The command is printed to
 // the Client's logger at V(1) (13-obs §5.1); sensitive headers such as
 // Authorization MUST be redacted to a placeholder. The setter only records
-// the switch; the engine consumes it when the curl logging is wired (M3-05).
+// the switch; the engine consumes it on every attempt (middleware.go,
+// M3-05).
 func (r *Request) EnableCurlOutput() *Request {
 	r.curlOutput = true
 	return r

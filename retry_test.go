@@ -163,8 +163,8 @@ func (rec *retry12BodyRecorder) snapshot() []*retry12BodyTracker {
 
 // retry12LogSink is a recording logr.LogSink for the logr.Error assertions
 // (hook spec §5.4.4 body-invariant violation). Client.logger is assigned
-// directly because SetLogger only arrives in M3-04 (same pattern as the
-// other M2 test waves, e.g. m210LogSink).
+// directly: this M2-era helper predates SetLogger (landed in M3-04; same
+// pattern as the other M2 test waves, e.g. m210LogSink).
 type retry12LogSink struct {
 	mu   sync.Mutex
 	errs []string

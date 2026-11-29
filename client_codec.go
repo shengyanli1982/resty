@@ -21,9 +21,16 @@ package resty
 // validation; an unparsable or unregistered request Content-Type
 // short-circuits at lookup time with a *CodecError (C3), never with a
 // silent fallback.
+//
+// A same-key override — including one replacing the built-in JSON encoder
+// — emits a single V(2) trace log line (T-38, 13-obs §2.2) carrying
+// content_type and hook_id.
 func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
 	if c.built {
 		return c // frozen: post-Build registration does not take effect
+	}
+	if _, overridden := c.encoders[contentType]; overridden {
+		c.logCodecOverride("resty: encoder registration overridden", contentType, HookIDRequestEncoder)
 	}
 	c.encoders[contentType] = enc
 	return c
@@ -47,10 +54,32 @@ func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
 // performs no validation; a response whose Content-Type misses the registry
 // short-circuits with a *CodecError (C4) — a registry miss is never
 // silently skipped.
+//
+// A same-key override — including one replacing the built-in JSON decoder
+// — emits a single V(2) trace log line (T-38, 13-obs §2.2) carrying
+// content_type and hook_id.
 func (c *Client) SetDecoder(contentType string, dec Decoder) *Client {
 	if c.built {
 		return c // frozen: post-Build registration does not take effect
 	}
+	if _, overridden := c.decoders[contentType]; overridden {
+		c.logCodecOverride("resty: decoder registration overridden", contentType, HookIDResponseDecoder)
+	}
 	c.decoders[contentType] = dec
 	return c
+}
+
+// logCodecOverride emits the single V(2) trace line required when a
+// same-key SetEncoder/SetDecoder call replaces an existing registration
+// (T-38, hook spec §9.1; 13-obs §2.2 V(2) row). The message is a literal
+// constant supplied by the caller and the field names come from the §2.3
+// whitelist (content_type, hook_id). The level check precedes any argument
+// construction (§2.4); registration is a cold construction-phase path, so
+// the trace never touches the per-request hot path (G-08).
+func (c *Client) logCodecOverride(msg, contentType, hookID string) {
+	if c.logger.V(2).Enabled() {
+		c.logger.V(2).Info(msg,
+			"content_type", contentType,
+			"hook_id", hookID)
+	}
 }

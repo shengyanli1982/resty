@@ -21,10 +21,12 @@ package resty
 //   - T-40 duplicates T-128 (encoder panic → HK-006 + *CodecError{Panicked:
 //     true}), covered by error_codec_test.go — mapping registered here, not
 //     re-implemented.
-//   - D-28: T-54/T-55/T-56 (metrics/prom) are deferred to M3 — not
-//     implemented in this wave.
-//   - T-38's V(2) override-log assertion belongs to M3-05 (anchor comment in
-//     wire_resource_contract_test.go); this wave asserts behavior only.
+//   - D-28: T-54/T-55/T-56 (metrics/prom) were deferred to M3 (since
+//     landed: metrics.go, restycontrib/restyprom) — not implemented in
+//     this wave.
+//   - T-38's V(2) override-log assertion was deferred out of this wave;
+//     the log wiring and its assertion landed in M4-06
+//     (wire_resource_contract_test.go). This wave asserted behavior only.
 //   - D-26: the spec's resp.DecodeSkipped / resp.Truncated fields are
 //     realized as the methods DecodeSkipped()/Truncated().
 //   - attempt is 1-based everywhere (appendix F Q2).

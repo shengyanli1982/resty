@@ -133,9 +133,12 @@ func (c *Client) OnBeforeRequest(h RequestHook) *Client {
 // HK-010 hooks run on every attempt after the *http.Request is fully built
 // and before RoundTrip, right after HK-001, in registration order; they see
 // only the native *http.Request (enforced layering, hook spec §4.1.1 HK-010
-// — the wire escape hatch). A nil h is ignored with a V(1) log line (§6.1.1).
-// Registration MUST complete before the first request / Build; afterwards the
-// call is a silent no-op (§6.1.3 v1 convention, D-27).
+// — the wire escape hatch). Resource responsibility: the hook MUST NOT
+// close httpReq.Body — body ownership (original or hook-installed) stays
+// with the engine (RawRequestHook, hook spec §5.4.3). A nil h is ignored
+// with a V(1) log line (§6.1.1). Registration MUST complete before the
+// first request / Build; afterwards the call is a silent no-op (§6.1.3 v1
+// convention, D-27).
 func (c *Client) OnRequestBuilt(h RawRequestHook) *Client {
 	if c.built {
 		return c // frozen: post-Build registration does not take effect

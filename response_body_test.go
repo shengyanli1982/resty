@@ -33,8 +33,9 @@ func respBodyTestReleaseIdleConns() {
 // respBodyTestSyntheticRT returns a RoundTripper answering every request
 // with a synthetic 200 OK whose body is the given tracked ReadCloser, making
 // the engine's body-close behavior observable (T-89 subset) without any
-// network I/O. The M1 client dispatches through httpClient.Transport, which
-// these tests replace directly (the SetTransport setter arrives in M2-06).
+// network I/O. The client dispatches through httpClient.Transport, which
+// these tests replace directly (an M1-era pattern predating the SetTransport
+// setter).
 func respBodyTestSyntheticRT(body io.ReadCloser, contentLength int64) roundTripperFunc {
 	return func(req *http.Request) (*http.Response, error) {
 		return &http.Response{

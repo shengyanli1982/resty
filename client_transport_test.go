@@ -284,9 +284,9 @@ func TestConcurrency_SharedClientManyGoroutines(t *testing.T) {
 	c.OnRequestBuilt(func(_ context.Context, httpReq *http.Request) error {
 		// Client-level HK-010 performing the same per-request read/write on
 		// the wire form (hook spec §5.1.2 step 9), which makes the isolation
-		// observable server-side independently of where the engine places
-		// the header merge relative to HK-001 (step 8; see the escalation
-		// about the current build-before-HK-001 ordering).
+		// observable server-side. The engine runs HK-001 before the build
+		// header merge (roadmap §9.13 invariant: encode → HK-001 → build →
+		// HK-010), so the HK-001 header above is already present here.
 		id := httpReq.Header.Get("X-M211-Worker")
 		httpReq.Header.Set("X-M211-Stamp", "worker-"+id)
 		return nil

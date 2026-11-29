@@ -19,9 +19,9 @@ package resty
 // the public getters (11-api §8.2).
 //
 // T-162 scope note: the full "attempt = 1,2,3 across rounds" sequence needs
-// the M2 retry loop (middleware.go anchor "M2: retry loop wraps here"); the
-// M1 observable subset is the 1-based first attempt. retry_test.go (M2-12)
-// re-asserts the per-round progression.
+// the retry loop (retry.go executeWithRetry, wired into middleware.go in
+// M2-08); the M1 observable subset is the 1-based first attempt.
+// retry_test.go (M2-12) re-asserts the per-round progression.
 //
 // All requests here run through the synthetic RoundTripper: no network I/O,
 // no idle connections, so no goleak cleanup is required in this file.
@@ -103,7 +103,7 @@ func TestContext_RequestID_NonEmpty(t *testing.T) {
 // TestContext_AttemptFromContext_UpdatesPerRound is T-162: the attempt value
 // carried by the request context is 1-based (11-api §8.2, aligned with
 // OnRetry). M1 executes exactly one attempt per request, so the observable
-// value is 1; the per-round progression 1,2,3 lands with the M2 retry loop
+// value is 1; the per-round progression 1,2,3 is asserted in retry_test.go
 // (see the file header scope note).
 func TestContext_AttemptFromContext_UpdatesPerRound(t *testing.T) {
 	c := New().SetDebug(true) // D-21 gate alternative to SetName

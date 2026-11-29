@@ -14,8 +14,7 @@ import (
 //  1. The engine wraps underlying errors (network, encode/decode) with %w so
 //     that errors.Is/errors.As chains are preserved.
 //  2. Hook short-circuit errors are wrapped as *HookError (carrying
-//     HookID/Index/Level context). The *HookError type is added in milestone
-//     M2 (task M2-03).
+//     HookID/Index/Level context); see below.
 //  3. Codec failures are wrapped as *CodecError (carrying Op/ContentType);
 //     see error_codec.go.
 //  4. The err passed to an HK-003 OnError hook is the final (already
@@ -38,18 +37,16 @@ var (
 
 	// ErrBodyStreamNoRetry reports that a request with a non-replayable
 	// streaming body (see (*Request).SetBodyStream) was configured with a
-	// positive retry count. Defined in M1 as a placeholder; returned by the
-	// retry engine in M2 (task M2-07).
+	// positive retry count. Returned by the retry engine (retry.go).
 	ErrBodyStreamNoRetry = errors.New("resty: body stream does not support retry")
 
 	// ErrClientClosed reports that a request was issued after (*Client).Close
-	// was called. Defined in M1 as a placeholder; returned by the client in
-	// M3 (task M3-04).
+	// was called. Returned by the execute path (middleware.go).
 	ErrClientClosed = errors.New("resty: client is closed")
 
 	// ErrRetryExhausted marks that all retry attempts have been consumed
-	// without success. Defined in M1 as a placeholder; returned by the retry
-	// engine in M2 (task M2-07).
+	// without success. Returned by the retry engine (retry.go), wrapped
+	// around the final attempt's error.
 	ErrRetryExhausted = errors.New("resty: retry attempts exhausted")
 )
 

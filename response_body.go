@@ -78,8 +78,11 @@ func (resp *Response) Truncated() bool {
 //     F08: responsibility transfer MUST be documented; roadmap §9.9).
 //   - Buffered mode (default): the engine already drained and closed the
 //     body at a single defer point, so RawBody returns a closed
-//     ReadCloser. Reads return an error (http.ErrBodyReadAfterClose); use
-//     String/Bytes/Body to access the buffered content instead.
+//     ReadCloser. Reads fail with the stdlib client-side closed-body error
+//     ("http: read on closed response body" — net/http's unexported
+//     errReadOnClosedResBody, which is NOT http.ErrBodyReadAfterClose and
+//     matches no exported sentinel); use String/Bytes/Body to access the
+//     buffered content instead.
 //
 // RawBody returns nil when the response or its underlying *http.Response is
 // nil (A2).

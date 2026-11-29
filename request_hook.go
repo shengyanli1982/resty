@@ -41,8 +41,10 @@ func (r *Request) OnBeforeRequest(h RequestHook) *Request {
 // for chaining (11-api §3.6): a wire rewrite effective for this request
 // only. h runs on every attempt after the *http.Request is fully built and
 // before RoundTrip, after all Client-level HK-010 hooks, and sees only the
-// native *http.Request (hook spec §4.1.1 HK-010). A nil h is ignored with a
-// V(1) log line (§6.1.1).
+// native *http.Request (hook spec §4.1.1 HK-010). Resource responsibility:
+// the hook MUST NOT close httpReq.Body — body ownership (original or
+// hook-installed) stays with the engine (RawRequestHook, hook spec §5.4.3).
+// A nil h is ignored with a V(1) log line (§6.1.1).
 func (r *Request) OnRequestBuilt(h RawRequestHook) *Request {
 	if h == nil {
 		r.logNilHook(HookIDOnRequestBuilt)

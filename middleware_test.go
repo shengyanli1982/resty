@@ -114,8 +114,8 @@ func midStubResponse(req *http.Request, status int, contentType string, bodyRC i
 
 // midCloseIdleConns registers idle-connection cleanup so real-request tests
 // keep the package-wide goleak guard (leak_test.go) green: New() pools
-// keep-alive connections on http.DefaultTransport and Client.Close only
-// arrives in M3-04.
+// keep-alive connections on http.DefaultTransport and these tests never call
+// Close (landed in M3-04), so the idle connections are closed directly.
 func midCloseIdleConns(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -731,8 +731,10 @@ func TestNetwork_ProxyUnreachable(t *testing.T) {
 // requires golang.org/x/net/http2 (not a dependency of this module, and
 // adding one is out of scope), so the RST_STREAM is produced over
 // ALPN-negotiated h2 on a TLS test server — the HTTP/2 stream semantics are
-// identical. The active_requests gauge round-trip (§5.4.7) needs the
-// MetricsRecorder, which lands in M3 (13-obs §2.2, M3-05 anchor): deferred.
+// identical. The active_requests gauge round-trip (§5.4.7) for this reset
+// scenario is not asserted here; the generic +1/−1 round-trip is covered at
+// the metrics layer (metrics_test.go) since the M3-05 MetricsRecorder
+// wiring.
 func TestNetwork_HTTP2StreamReset(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -915,8 +917,9 @@ func (midErrReader) Read([]byte) (int, error) { return 0, errMidReadBoom }
 // midLogSink is a minimal logr.LogSink so same-package tests can assign
 // Client.logger a non-discard logger (logr.Discard().IsZero() is true, so a
 // default client never takes the logger-injection arm). It records nothing;
-// identity comparison via Logger.GetSink is the assertion surface. SetLogger
-// arrives in M3-04.
+// identity comparison via Logger.GetSink is the assertion surface. This
+// M1-era helper predates SetLogger (landed in M3-04) and assigns the field
+// directly.
 type midLogSink struct{}
 
 // Init implements logr.LogSink.
@@ -941,10 +944,10 @@ func (s midLogSink) WithName(string) logr.LogSink { return s }
 
 // TestMiddleware_Execute_ClosedClient covers the fail-fast arm of the engine
 // entry (11-api §2.5: requests issued after Close return ErrClientClosed).
-// Close itself arrives in M3-04; the atomic closed flag is authoritative from
-// now on, so the test flips the flag directly. The Response is built via
-// newResponse without a raw response: every getter safely reports zero
-// values (A2, contract C-01) and nothing is dispatched.
+// Close (landed in M3-04) flips the authoritative atomic closed flag; the
+// test flips the flag directly to isolate the engine arm. The Response is
+// built via newResponse without a raw response: every getter safely reports
+// zero values (A2, contract C-01) and nothing is dispatched.
 func TestMiddleware_Execute_ClosedClient(t *testing.T) {
 	c := New()
 	transportCalled := false
@@ -1257,7 +1260,8 @@ func TestMiddleware_DecodeBody_Errors(t *testing.T) {
 // conditional injection (11-api §8.1/§8.2): a configured (non-discard) logger
 // is injected via logr.NewContext, so LoggerFromContext — and third-party
 // code reading logr.FromContext — observes the very same logger. Client.logger
-// is assigned directly because SetLogger only arrives in M3-04.
+// is assigned directly: this M1-era test predates SetLogger (landed in
+// M3-04).
 func TestMiddleware_InjectRequestValues_Logger(t *testing.T) {
 	sink := midLogSink{}
 	c := New()

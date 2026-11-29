@@ -48,8 +48,8 @@ type Response struct {
 	// traceInfo is the immutable timing snapshot of the request (M3-01,
 	// 13-obs §4, 11-api §4.4). The engine writes it once, after the attempt
 	// completes and only when tracing was enabled via
-	// (*Request).EnableTraceInfo (snapshot wiring lands in M3-05); it stays
-	// zero-valued otherwise. Read via TraceInfo().
+	// (*Request).EnableTraceInfo (snapshot wiring: M3-05, middleware.go);
+	// it stays zero-valued otherwise. Read via TraceInfo().
 	traceInfo TraceInfo
 	err       error // engine-level error (not an HTTP status error)
 }

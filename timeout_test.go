@@ -8,10 +8,10 @@ package resty
 // (handler-side delay); TP4 keeps sleeps minimal with wide tolerance margins.
 //
 // Scope note: T-158 (SetTotalTimeout spanning retries) and T-159
-// (SetRetryTimeout capping backoff) depend on the retry loop, which is M2
-// scope (middleware.go anchor "M2: retry loop wraps here"). Per the M1-14
-// dispatch they are NOT written here; they land with retry_test.go (M2-12,
-// 14-testing §7).
+// (SetRetryTimeout capping backoff) depend on the retry loop (retry.go
+// executeWithRetry, wired into middleware.go in M2-08). Per the M1-14
+// dispatch they are NOT written here; they landed with retry_test.go
+// (M2-12, 14-testing §7).
 
 import (
 	"context"

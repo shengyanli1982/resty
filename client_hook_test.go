@@ -59,8 +59,9 @@ func (rec *m210Recorder) reset() {
 
 // m210LogSink is a recording logr.LogSink so tests can assert the V(1)
 // notices (§6.1.1 nil-hook rule) and the logr.Error line (§6.1.4 no-match
-// rule) a Client emits. Client.logger is assigned directly because SetLogger
-// only arrives in M3-04 (same pattern as middleware_test.go midLogSink).
+// rule) a Client emits. Client.logger is assigned directly: this M2-era
+// helper predates SetLogger (landed in M3-04; same pattern as
+// middleware_test.go midLogSink).
 type m210LogSink struct {
 	mu         sync.Mutex
 	infoLevels []int

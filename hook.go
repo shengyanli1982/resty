@@ -89,8 +89,13 @@ type TransportWrapper func(rt http.RoundTripper) http.RoundTripper
 // It deliberately receives neither the resty *Request nor the *Client
 // (enforced layering). Mutations take effect as-is; when replacing
 // httpReq.Body the hook MUST keep GetBody and ContentLength in sync,
-// otherwise the engine disables retries for this request. It MUST NOT close
-// httpReq.Body. Returning a non-nil error short-circuits and triggers HK-003
+// otherwise the engine disables retries for this request.
+//
+// Resource responsibility transfer (hook spec §5.4.3): body ownership —
+// the original AND any hook-installed replacement — belongs to the engine,
+// which closes it on every completion/abort and pre-RoundTrip
+// short-circuit path. The hook MUST NOT close httpReq.Body itself.
+// Returning a non-nil error short-circuits and triggers HK-003
 // (hook spec §4.1.1 HK-010).
 type RawRequestHook func(ctx context.Context, httpReq *http.Request) error
 

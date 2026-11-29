@@ -23,11 +23,12 @@ package resty
 //   - T-40 duplicates T-128 (encoder panic → HK-006 + *CodecError{Panicked:
 //     true}), covered by error_codec_test.go — mapping registered, not
 //     re-implemented.
-//   - D-28: T-54/T-55/T-56 (metrics/prom) are deferred to M3 — not
-//     implemented in this wave.
-//   - T-38: only the behavior half (custom encoder overrides the built-in)
-//     is asserted here; the V(2) override-log assertion is M3-05 scope and
-//     is marked with an anchor comment below.
+//   - D-28: T-54/T-55/T-56 (metrics/prom) were deferred to M3 (since
+//     landed: metrics.go, restycontrib/restyprom) — not implemented in
+//     this wave.
+//   - T-38: both halves are asserted here — the behavior half (custom
+//     encoder overrides the built-in) and the V(2) override-log half (the
+//     log wiring landed in M4-06; the former M3-05 anchor is consumed).
 //   - D-26: the spec's resp.DecodeSkipped / resp.Truncated fields are
 //     realized as the methods DecodeSkipped()/Truncated().
 //   - attempt is 1-based everywhere (appendix F Q2).
@@ -48,6 +49,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,6 +75,79 @@ func (e *wrcProbeEncoder) Encode(w io.Writer, _ any) error {
 	e.calls.Add(1)
 	_, err := io.WriteString(w, e.out)
 	return err
+}
+
+// wrcOverrideLogEntry is one Info call recorded by wrcOverrideLogSink.
+type wrcOverrideLogEntry struct {
+	level int
+	msg   string
+	kvs   []any
+}
+
+// kvValue returns the value paired with key in the entry's kv sequence.
+func (e wrcOverrideLogEntry) kvValue(key string) (any, bool) {
+	for i := 0; i+1 < len(e.kvs); i += 2 {
+		if k, ok := e.kvs[i].(string); ok && k == key {
+			return e.kvs[i+1], true
+		}
+	}
+	return nil, false
+}
+
+// wrcOverrideLogSink is a recording logr.LogSink for the T-38 V(2)
+// override-log assertion, rebuilt under this file's wrc* prefix (task rule:
+// no cross-file borrowing of private helpers — same minimal shape as
+// request_debug_test.go dbgLogSink). Every level passes the Enabled gate so
+// V(2)-guarded lines actually fire; the mutex follows the dbgLogSink
+// convention even though the override line is emitted synchronously on the
+// test goroutine.
+type wrcOverrideLogSink struct {
+	mu      sync.Mutex
+	entries []wrcOverrideLogEntry
+}
+
+// Init implements logr.LogSink.
+func (s *wrcOverrideLogSink) Init(logr.RuntimeInfo) {}
+
+// Enabled implements logr.LogSink; every level is enabled so V(2) traces
+// are emitted and recorded.
+func (s *wrcOverrideLogSink) Enabled(int) bool { return true }
+
+// Info implements logr.LogSink and records the call verbatim.
+func (s *wrcOverrideLogSink) Info(level int, msg string, kv ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, wrcOverrideLogEntry{
+		level: level,
+		msg:   msg,
+		kvs:   append([]any(nil), kv...),
+	})
+}
+
+// Error implements logr.LogSink; the same-key override path MUST NOT log at
+// Error (13-obs §2.2: Error is reserved for unrecoverable failures), so
+// error lines are intentionally not recorded.
+func (s *wrcOverrideLogSink) Error(error, string, ...any) {}
+
+// WithValues implements logr.LogSink; the recording sink stays the single
+// collection point.
+func (s *wrcOverrideLogSink) WithValues(...any) logr.LogSink { return s }
+
+// WithName implements logr.LogSink.
+func (s *wrcOverrideLogSink) WithName(string) logr.LogSink { return s }
+
+// find returns the recorded Info calls emitted at the given level with the
+// exact literal message.
+func (s *wrcOverrideLogSink) find(level int, msg string) []wrcOverrideLogEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []wrcOverrideLogEntry
+	for _, e := range s.entries {
+		if e.level == level && e.msg == msg {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // wrcFault500 programs one 500 response on a faultServer (14-testing §4.2).
@@ -278,11 +353,9 @@ func TestEncoder_ParamStripping(t *testing.T) {
 
 // TestEncoder_OverrideBuiltin is T-38 (hook spec §9.1, §3.1.1, §6.3.5):
 // SetEncoder("application/json", custom) overrides the built-in JSON encoder
-// (last registration wins on the same key). Only the behavior half is
-// asserted in this wave:
-//
-//	M3-05: assert V(2) override log line (spec T-38 "V(2) 日志一条"; log
-//	wiring is deferred to M3-05 per the Orchestrator ruling).
+// (last registration wins on the same key) and — the log half of T-38,
+// wired in M4-06 — the override emits exactly one V(2) trace line carrying
+// the §2.3 whitelist fields content_type and hook_id (13-obs §2.2 V(2) row).
 func TestEncoder_OverrideBuiltin(t *testing.T) {
 	var mu sync.Mutex
 	var wireBody []byte
@@ -296,8 +369,22 @@ func TestEncoder_OverrideBuiltin(t *testing.T) {
 
 	custom := &wrcProbeEncoder{out: `{"custom":true}`}
 	c := newTestClient(t, srv)
+	sink := &wrcOverrideLogSink{}
+	c.SetLogger(logr.New(sink))
 	c.SetEncoder("application/json", custom) // overrides the built-in registration
 	t.Cleanup(wrcReleaseIdleConns)
+
+	// T-38 log half (spec: "V(2) 日志一条"): the same-key override MUST emit
+	// exactly one V(2) line — literal message, whitelist kv fields.
+	overrides := sink.find(2, "resty: encoder registration overridden")
+	require.Len(t, overrides, 1,
+		"T-38: a same-key SetEncoder override MUST emit exactly one V(2) log line")
+	ct, hasCT := overrides[0].kvValue("content_type")
+	assert.True(t, hasCT && ct == "application/json",
+		"13-obs §2.3: the override trace carries content_type")
+	hid, hasHID := overrides[0].kvValue("hook_id")
+	assert.True(t, hasHID && hid == HookIDRequestEncoder,
+		"13-obs §2.3: the override trace carries hook_id (HK-008)")
 
 	// No explicit Content-Type: a struct/map body defaults to
 	// application/json, which now routes to the custom encoder.
@@ -588,7 +675,8 @@ func TestResourceSafety_BodyClosedOnPanic(t *testing.T) {
 // TestResourceSafety_CleanupBeforeOnError is T-50 (hook spec §9.1, §5.4.1):
 // cleanup precedes notification — by the time HK-003 runs, the response
 // body MUST already be drained and closed; reading it inside the hook MUST
-// return "http: read on closed response body" (http.ErrBodyReadAfterClose).
+// return "http: read on closed response body" (net/http's unexported
+// errReadOnClosedResBody, not http.ErrBodyReadAfterClose).
 func TestResourceSafety_CleanupBeforeOnError(t *testing.T) {
 	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

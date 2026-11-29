@@ -7,12 +7,10 @@ package resty
 // helpers come from testutil_test.go (contract C-12).
 //
 // Coverage note: T-102 (TestClient_Build_Idempotent) is intentionally absent
-// from this file. Build() is delivered in M2 (20-development-roadmap.md §M2:
-// client_transport.go "Build() 固化 (sync.Once)"); the current M1 tree has no
-// Build method (transport.go only provides the unexported buildTransport), so
-// the case cannot be written against the M1 API surface. Escalated to the
-// Orchestrator as a roadmap §3.3 vs §M2 scope conflict; the case lands with
-// M2-06.
+// from this file. It was written at the M1 wave, when the tree had no Build
+// method (transport.go only provided the unexported buildTransport); the case
+// landed with M2-06 in client_transport_test.go, next to the Build API it
+// exercises.
 
 import (
 	"net/http"
@@ -199,10 +197,10 @@ func TestClient_BodyLimit_RequestExceed(t *testing.T) {
 
 // TestClient_BodyLimit_ResponseExceed is T-101: with
 // SetResponseBodyLimit(10) a 100-byte response body MUST be truncated so the
-// buffered body is at most 10 bytes. The Truncated() getter proposed by the
-// table does not exist in the delivered API (Orchestrator ruling), so the
-// truncation is asserted through String()/Bytes() lengths: exactly 10 of the
-// 100 sent bytes are buffered.
+// buffered body is at most 10 bytes and resp.Truncated() reports true (hook
+// spec §5.3; the D-26 getter). Truncation is asserted directly through
+// Truncated() plus the String()/Bytes() lengths: exactly 10 of the 100 sent
+// bytes are buffered.
 func TestClient_BodyLimit_ResponseExceed(t *testing.T) {
 	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(strings.Repeat("b", 100)))
@@ -215,6 +213,7 @@ func TestClient_BodyLimit_ResponseExceed(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 
+	assert.True(t, resp.Truncated(), "hook spec §5.3: the limit cut MUST set Truncated()")
 	assert.LessOrEqual(t, len(resp.Bytes()), 10)
 	// Truncation actually happened (100 bytes sent, only the limit buffered).
 	assert.Len(t, resp.Bytes(), 10)

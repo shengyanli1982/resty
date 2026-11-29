@@ -81,8 +81,8 @@ type Request struct {
 	reqOnRetry         []RetryHook          // HK-005 (request_hook.go OnRetry)
 	reqOnAfterDecode   []AfterDecodeHook    // HK-011 (request_hook.go OnAfterDecode)
 
-	// Debug controls. Pre-seeded in M1 per guardrail G-07; consumed when
-	// request_debug.go lands (00-dev-plan M3-02).
+	// Debug controls (00-dev-plan M3-02): consumed by request_debug.go —
+	// SetDebug flips debug, EnableCurlOutput flips curlOutput.
 	debug      bool // enable per-request debug logging (request_debug.go SetDebug)
 	curlOutput bool // print the equivalent curl command (request_debug.go EnableCurlOutput)
 
@@ -91,10 +91,10 @@ type Request struct {
 	// while false the engine never constructs a clientTrace, so the default
 	// path keeps zero allocations (G-08). When enabled, the engine stores
 	// the per-request collector in traceInfo and, after the attempt
-	// completes, writes its snapshot into Response.traceInfo (wired in
-	// M3-05).
-	enableTrace bool         // opt in to httptrace collection; set by EnableTraceInfo, consumed by the engine (M3-05)
-	traceInfo   *clientTrace //nolint:unused // per-request trace collector; wired in M3-05 (engine)
+	// completes, writes its snapshot into Response.traceInfo (M3-05,
+	// middleware.go).
+	enableTrace bool         // opt in to httptrace collection; set by EnableTraceInfo, consumed by the engine (middleware.go)
+	traceInfo   *clientTrace // per-request trace collector; stamped by the attempt pipeline (middleware.go TraceInfo injection)
 
 	retryCount *int // nil = inherit the Client-level retry count; resolved in retry.go (executeWithRetry)
 

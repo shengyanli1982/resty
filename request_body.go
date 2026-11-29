@@ -100,9 +100,18 @@ func (r *Request) SetFormDataFromValues(data url.Values) *Request {
 // (11-api-design.md §3.2). The engine sends the stream as-is without
 // buffering and cannot replay it, so retries are disabled for this request:
 // when a positive retry count is configured, execution short-circuits with
-// ErrBodyStreamNoRetry instead of silently sending an empty body. The
-// short-circuit check is wired into the retry engine in M2 (task M2-07);
-// this method only records the stream.
+// ErrBodyStreamNoRetry instead of silently sending an empty body (checked
+// by the retry engine, retry.go).
+//
+// Resource responsibility transfer: once an attempt starts, close ownership
+// of reader passes to the engine — after the build the stream IS
+// httpReq.Body, which net/http closes on every completion/abort path, and a
+// pre-RoundTrip short-circuit closes it as well (closePendingRequestBody
+// before the build, httpReq.Body.Close() after it; hook spec §5.4.3) when
+// reader implements io.Closer. The caller MUST NOT close or reuse reader on
+// these paths. Exception: short-circuits before any attempt (a closed
+// client → ErrClientClosed, retries configured → ErrBodyStreamNoRetry)
+// never touch the stream — the caller keeps ownership and SHOULD close it.
 func (r *Request) SetBodyStream(reader io.Reader) *Request {
 	r.body, r.bodyBytes = nil, nil
 	r.bodyStream = reader
