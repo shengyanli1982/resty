@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -28,7 +30,12 @@ import (
 // §5.1.2 steps 6–14) and MUST NOT be rearranged: HK-001 operates on the
 // resty *Request BEFORE the wire request is built, so its mutations
 // (SetHeader, SetBody, cookies, ...) are reflected in the build product
-// (§3.2.1). Observability (M3-05) joins at the remaining M3 anchors below.
+// (§3.2.1). Observability (M3-05, 13-obs) is wired into this flow: the
+// metrics gauge pair and the start clock at the execute entry, TraceInfo
+// injection before the build and its snapshot after buffering, the debug
+// request/curl and response dumps around RoundTrip, and RecordRequest plus
+// the final Error/V(1) log lines at the execute exit — every site gated by
+// a nil/bool/Enabled check so the default path stays at the B1 budget.
 
 const (
 	// defaultBodyContentType routes a pending body whose request declares no
@@ -113,8 +120,30 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	r.method = method
 	r.url = url
 
-	// M3: metrics/log here (RecordRequest, IncrementActiveRequests and the
-	// request-level log line; 13-obs §2.2, 15-eco §3.1).
+	// === M3-05 observability start (13-obs §2.2/§3, 15-eco §3.1) ===
+	// The clock is read once per logical request, and only while an
+	// observer exists: a metrics recorder needs the total duration
+	// (RecordRequest spans every retry) and any injected logger needs
+	// duration_ms on the final-failure and V(1) lines. The default client
+	// (nil recorder, discard logger) pays two scalar checks and no
+	// time.Now — nil-check skip per 12-perf §1.2 (T-171, G-08).
+	var startedAt time.Time
+	if c.metricsRecorder != nil || !c.logger.IsZero() {
+		startedAt = time.Now()
+	}
+	// Active-request gauge: +1 at the entry, -1 on EVERY exit of execute —
+	// error returns and panic unwinding included — via defer, so the pair
+	// can never diverge and the gauge returns to zero (T-173). The labels
+	// are computed once and shared by both calls. Deliberately NOT attached
+	// to the per-attempt cleanup defer: retries would decrement per attempt
+	// and the streaming mode registers no defer at all. nil recorder: the
+	// whole block is skipped by the single check above (T-171).
+	var metricsHost string
+	if c.metricsRecorder != nil {
+		metricsHost = metricsHostFor(r)
+		c.metricsRecorder.RecordActiveRequests(method, metricsHost, 1)
+		defer c.metricsRecorder.RecordActiveRequests(method, metricsHost, -1)
+	}
 
 	// === Context: injected values (11-api §8.1/§8.2, conditional per D-21),
 	// then the total timeout as the outermost layer (11-api §8.4). The
@@ -198,7 +227,28 @@ func (r *Request) execute(method, url string) (*Response, error) {
 		finalURL := r.resolveURL(url)
 
 		var bodyReader io.Reader
+		// Multipart-only state (M3-06): the engine-owned pipe reader needs an
+		// explicit Close when the attempt aborts BEFORE the http.Request takes
+		// ownership (NewRequest failure), and the build-time-boundary
+		// Content-Type is applied to the wire request right after the build.
+		var multipartPipe *io.PipeReader
+		var multipartContentType string
 		switch {
+		case r.isMultipart():
+			// The multipart representation wins over every other body
+			// (11-api §3.2, request.go body contract): streamed through an
+			// io.Pipe, never buffered (T-182), unknown length → net/http
+			// frames it chunked. The pipe reader is an io.ReadCloser, so
+			// NewRequest installs it as Body verbatim and net/http's close on
+			// every completion/abort path unblocks the writer goroutine
+			// (request_multipart.go ownership contract).
+			multipartPipe, multipartContentType = r.newMultipartBody()
+			bodyReader = multipartPipe
+			// From build time on the body IS a non-replayable stream: keep
+			// the flag/field pair consistent so every generic stream site
+			// (body-limit skip, curl rendering, closePendingRequestBody)
+			// keys off the right state.
+			r.bodyStream, r.isBodyStream = multipartPipe, true
 		case r.isBodyStream:
 			// Sent as-is without buffering; unknown length → chunked (11-api
 			// §3.2). Non-replayable: the retry loop short-circuits a stream
@@ -211,9 +261,42 @@ func (r *Request) execute(method, url string) (*Response, error) {
 			// fresh reader per attempt rewinds the shared encoded bytes.
 			bodyReader = bytes.NewReader(r.bodyBytes)
 		}
+
+		// === TraceInfo injection (M3-05, 13-obs §4.2): a fresh per-attempt
+		// clientTrace is constructed ONLY when the request opted in via
+		// EnableTraceInfo — the disabled default never constructs one and
+		// stays allocation-free (T-131, 12-perf §1.2). Each attempt collects
+		// independently (clientTrace carries atomic state and MUST NOT be
+		// pooled or reused, 12-perf §2.3); r.attempt was stamped by the retry
+		// loop before this frame ran. The trace rides in the attempt context
+		// so RoundTrip observes it (13-obs §4.2 injection flow).
+		var trace *clientTrace
+		if r.enableTrace {
+			trace = &clientTrace{}
+			trace.attempt = r.attempt
+			r.traceInfo = trace
+			ctx = httptrace.WithClientTrace(ctx, trace.buildClientTrace())
+		}
+
 		httpReq, err := http.NewRequestWithContext(ctx, method, finalURL, bodyReader)
 		if err != nil {
+			if multipartPipe != nil {
+				// The engine-owned pipe never reached httpReq.Body (which
+				// would own its close from here on): close the read end so
+				// the writer goroutine unblocks and exits instead of parking
+				// on an unread pipe forever (goleak-clean, ownership
+				// contract in request_multipart.go).
+				_ = multipartPipe.Close()
+			}
 			return newResponse(r, nil, nil, time.Time{}, err), err
+		}
+
+		// The multipart Content-Type — carrying the boundary generated at
+		// build time (11-api §3.2) — is applied BEFORE the dst-wins header
+		// merges, so neither request- nor client-level defaults can replace
+		// the boundary the wire body is actually framed with.
+		if multipartContentType != "" {
+			httpReq.Header.Set("Content-Type", multipartContentType)
 		}
 
 		// Headers: request-level values first, client-level defaults fill the
@@ -279,6 +362,41 @@ func (r *Request) execute(method, url string) (*Response, error) {
 			return newResponse(r, nil, nil, time.Time{}, hostErr), hostErr
 		}
 
+		// === Debug output (M3-05, 13-obs §5.1/§5.3): the request summary and
+		// the equivalent curl command flow to the client logger at V(1)
+		// (§5.1 "MUST 输出到 Client 的 logger（V(1) 级别）"). Effective debug
+		// is the OR of the request- and client-level switches (§5.3 request
+		// level overrides client level; task contract r.debug || c.debug) and
+		// debug mode auto-enables the curl output (§5.3 "自动启用
+		// EnableCurlOutput"). The build is final here — HK-010 ran and the
+		// SSRF re-check passed — so the rendering shows exactly what goes on
+		// the wire. Cold path (roadmap §9.1 rule 1 exempts debug mode): with
+		// the flags off the cost is two bool reads, and the rendering itself
+		// additionally hides behind the V(1).Enabled() gate (§2.4).
+		if effDebug := r.debug || c.debug; (effDebug || r.curlOutput) && c.logger.V(1).Enabled() {
+			v1 := c.logger.V(1)
+			if effDebug {
+				// §5.3 request summary: method, URL, body size, content type;
+				// the (redacted) headers are carried by the curl artifact
+				// below, which debug mode always emits (§5.3). Field names
+				// per the §2.3 whitelist.
+				v1.Info("resty: request",
+					"method", method,
+					"url", httpReq.URL.String(),
+					"body_size", len(r.bodyBytes),
+					"content_type", httpReq.Header.Get("Content-Type"))
+			}
+			// Streaming bodies render without the -d flag: their bytes are
+			// unknown here and MUST NOT be consumed (formatCurlCommand
+			// contract: nil body). Sensitive headers are redacted inside
+			// formatCurlCommand via redactHeader/sensitiveHeaders (§2.5).
+			var curlBody []byte
+			if !r.isBodyStream {
+				curlBody = r.bodyBytes
+			}
+			v1.Info(formatCurlCommand(httpReq, curlBody))
+		}
+
 		// === RoundTrip ===
 		// Dispatch always goes through httpClient.Do so that redirect and
 		// cookie-jar semantics apply (10-arch §7: transport layer →
@@ -302,8 +420,10 @@ func (r *Request) execute(method, url string) (*Response, error) {
 		// caller via RawBody and MUST NOT close here (04-conv F08, roadmap
 		// §9.9); on a retry the loop performs the only drain instead.
 		if !r.doNotParseResponse {
-			// M3: metrics/log here (DecrementActiveRequests joins this cleanup
-			// defer — 12-perf §3.1).
+			// (M3-05 note: the active-requests gauge does NOT join this
+			// per-attempt cleanup defer — it decrements exactly once per
+			// logical request on the execute-level defer, so retries and the
+			// defer-less streaming mode can never unpair the +1/-1, T-173.)
 			defer drainAndClose(rawResp.Body)
 		}
 
@@ -326,6 +446,35 @@ func (r *Request) execute(method, url string) (*Response, error) {
 		// resp.Truncated() == true", T-101); false in streaming mode where
 		// nothing is buffered.
 		resp.truncated = truncated
+
+		// === TraceInfo snapshot (M3-05, 13-obs §4.5 timing guarantees):
+		// taken after RoundTrip returned and the body was buffered, and
+		// BEFORE HK-002 fires so OnAfterResponse hooks already observe
+		// resp.TraceInfo(). The snapshot is an immutable value copy — no
+		// concurrent access to the live collector escapes. Tracing disabled:
+		// one nil check, zero cost (13-obs §4.2).
+		if trace != nil {
+			resp.traceInfo = trace.snapshot()
+		}
+
+		// === Debug response dump (M3-05, 13-obs §5.3: status_code, headers,
+		// body digest at V(1)). The dump shows the wire response BEFORE
+		// HK-002 may replace the buffered body via SetBodyOverride. §2.5:
+		// sensitive response headers are redacted (redactHeader) and the body
+		// digest is capped at 512 bytes — full bodies MUST NOT reach the log
+		// and the digest renders only in debug mode. Streaming mode carries
+		// no buffered body: headers only. Cold path behind the flag reads and
+		// the V(1).Enabled() gate (§2.4, roadmap §9.1 rule 1).
+		if r.debug || c.debug {
+			if v1 := c.logger.V(1); v1.Enabled() {
+				v1.Info(renderDebugResponse(rawResp, body))
+				if trace != nil {
+					// §5.3 TraceInfo row: the full timing breakdown joins the
+					// debug output when EnableTraceInfo is on as well.
+					v1.Info(renderTraceInfo(resp.traceInfo))
+				}
+			}
+		}
 
 		// === HK-002 OnAfterResponse: reverse order by default
 		// (SetReverseResponseHooks(false) switches to registration order);
@@ -463,6 +612,51 @@ func (r *Request) execute(method, url string) (*Response, error) {
 			hookResp = resp
 		}
 		c.notifyError(ctx, r, hookResp, err)
+
+		// M3-05: the final-failure Error line (13-obs §2.2: Error fires ONLY
+		// here — on the unrecoverable result handed to the user — and never
+		// on intermediate retry failures; cleanup and HK-003 already ran,
+		// §5.4.1). Sink-gated per §2.1 so the discard logger never pays the
+		// kv construction; field names per the §2.3 whitelist. startedAt is
+		// always set under this gate (a non-nil sink implies the entry clock
+		// read happened). Cold path: failure exits only.
+		if c.logger.GetSink() != nil {
+			c.logger.Error(err, "request failed",
+				"method", method,
+				"url", finalRequestURL(r),
+				"host", metricsHostFor(r),
+				"status_code", resp.StatusCode(),
+				"attempt", r.attempt,
+				"duration_ms", float64(time.Since(startedAt).Microseconds())/1000.0)
+		}
+	}
+
+	// M3-05: RecordRequest — exactly once at the final exit of the logical
+	// request, carrying the total duration INCLUDING every retry and backoff
+	// wait (metrics.go GoDoc: "the final result of one complete request,
+	// including all of its retries"). statusCode reads 0 when no response
+	// was ever received (nil-safe getter, A2). nil recorder: one check, no
+	// call (T-171/T-172/T-175 anchor).
+	if c.metricsRecorder != nil {
+		c.metricsRecorder.RecordRequest(method, metricsHost, resp.StatusCode(), time.Since(startedAt), err)
+	}
+
+	// M3-05: the V(1) request-summary line of 13-obs §2.2 ("request
+	// completed") on the non-error exit — HTTP error statuses included, they
+	// are not engine failures (contract C-01); the failure exit is covered
+	// by the Error line above and MUST NOT double-log at V(1). Level-checked
+	// BEFORE any parameter construction (§2.4); fields per the §2.3
+	// whitelist. body_size reads 0 in streaming mode (nothing is buffered).
+	if err == nil {
+		if v1 := c.logger.V(1); v1.Enabled() {
+			v1.Info("request completed",
+				"method", method,
+				"url", finalRequestURL(r),
+				"status_code", resp.StatusCode(),
+				"duration_ms", float64(time.Since(startedAt).Microseconds())/1000.0,
+				"body_size", len(resp.body),
+				"content_type", resp.Header().Get("Content-Type"))
+		}
 	}
 	return resp, err
 }
@@ -598,7 +792,11 @@ func appendQuery(u string, clientParams, reqParams url.Values) string {
 // representation invariant (request.go: exactly one of body / bodyBytes /
 // bodyStream is populated; retry replays then reuse the encoded bytes
 // without re-allocating, T-145). A body already in its final representation
-// (pass-through bytes, stream, or none) skips the stage entirely.
+// (pass-through bytes, stream, or none) skips the stage entirely — and so
+// does any request carrying multipart parts: the multipart representation
+// wins over the pending body (request.go body contract, M3-06), which is
+// therefore never encoded nor sent, and the Codec stage is bypassed like
+// every dedicated route (roadmap §9.16).
 //
 // The effective Content-Type resolves request header → client default →
 // JSON (T-103); lookup normalization is the registry's job (C-02). A
@@ -620,6 +818,13 @@ func appendQuery(u string, clientParams, reqParams url.Values) string {
 // automatic Content-Type (T-104/T-105).
 func (r *Request) encodeBody(ctx context.Context) error {
 	if r.body == nil {
+		return nil
+	}
+	// Multipart wins over a pending body (see GoDoc): never encode bytes
+	// that the body selection will not send — and never let a codec failure
+	// short-circuit a request whose wire body is the multipart stream. After
+	// the nil check so the bodiless hot path pays nothing (G-08).
+	if r.isMultipart() {
 		return nil
 	}
 	c := r.client
@@ -812,4 +1017,126 @@ func (c *Client) safeDecodeBody(ctx context.Context, req *Request, contentType s
 		}
 	}()
 	return c.decodeBody(contentType, body, v)
+}
+
+// === M3-05 observability helpers (13-obs §2/§3/§5) ===
+//
+// All helpers below run exclusively behind an observer gate — the metrics
+// nil check, the logger sink/Enabled checks or the debug flags — so the
+// default hot path never reaches them (12-perf §1.2, G-08). Rendering is
+// cold-path work: fmt/strings/slices are allowed here (roadmap §9.1 rule 1:
+// error construction, panic recovery, V(>=2) logging and debug mode are the
+// sanctioned cold-path exemptions).
+
+// debugBodySummaryLimit caps the response body bytes rendered in the V(1)
+// debug summary (13-obs §2.5: the digest is the "前 512 字节"; full bodies
+// MUST NOT reach the log).
+const debugBodySummaryLimit = 512
+
+// metricsHostFor derives the low-cardinality host label of a request for
+// metrics and logs (13-obs §2.3 host = URL.Host; §3.4: full URLs, paths and
+// query parameters MUST NOT be label values). It re-resolves the target URL
+// deterministically from the same inputs the build stage uses, so every
+// recording site of one logical request — the entry/exit gauge pair,
+// RecordRequest and RecordRetry — reports an identical label set even before
+// the first attempt built a wire request. Hook rewrites of the wire URL
+// (allowHostOverride) never leak into the labels, keeping cardinality
+// bounded by the configured targets. Unparsable targets degrade to "".
+func metricsHostFor(r *Request) string {
+	u, err := url.Parse(r.resolveURL(r.url))
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// finalRequestURL reports the full URL for the url field of the log lines
+// (13-obs §2.3): the wire URL of the built native request when an attempt
+// reached the build stage, otherwise the resolved target URL (early failures
+// — encode, HK-001 short-circuit, build errors — never build a wire request).
+func finalRequestURL(r *Request) string {
+	if rr := r.rawRequest; rr != nil && rr.URL != nil {
+		return rr.URL.String()
+	}
+	return r.resolveURL(r.url)
+}
+
+// renderDebugResponse renders the debug-mode response summary as a single
+// V(1) text artifact (13-obs §5.3 response row: status_code, headers, body
+// digest). Headers are emitted in sorted-key order for deterministic output
+// and pass through redactHeader so sensitive values (Set-Cookie and friends,
+// §2.5) never reach the log; the body digest is capped at
+// debugBodySummaryLimit bytes with the truncation marker of §5.1 style. body
+// is nil in streaming mode — the dump then shows the status line and headers
+// only. The rendered artifact travels as the log MESSAGE (the §2.3 whitelist
+// has no key for multi-line dumps; messages of structured event lines stay
+// literal constants — see the debug block in runAttempt).
+func renderDebugResponse(raw *http.Response, body []byte) string {
+	var b strings.Builder
+	b.WriteString(raw.Proto)
+	b.WriteByte(' ')
+	b.WriteString(raw.Status)
+	b.WriteByte('\n')
+
+	keys := make([]string, 0, len(raw.Header))
+	for k := range raw.Header {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		for _, v := range raw.Header[k] {
+			b.WriteString(k)
+			b.WriteString(": ")
+			b.WriteString(redactHeader(k, v))
+			b.WriteByte('\n')
+		}
+	}
+
+	if len(body) > 0 {
+		b.WriteByte('\n')
+		summary := body
+		if len(summary) > debugBodySummaryLimit {
+			summary = summary[:debugBodySummaryLimit]
+		}
+		b.Write(summary)
+		if len(body) > debugBodySummaryLimit {
+			b.WriteString("\n... (truncated, total " + strconv.Itoa(len(body)) + " bytes)")
+		}
+	}
+	return b.String()
+}
+
+// renderTraceInfo renders the full TraceInfo breakdown as a V(1) text
+// artifact (13-obs §5.3 TraceInfo row: "全部耗时字段" when EnableTraceInfo
+// joins debug mode). Every field of the value snapshot is emitted, including
+// the connection metadata; RemoteAddr is skipped when nil (no connection was
+// ever obtained). Like renderDebugResponse the artifact travels as the log
+// message — the §2.3 whitelist has no per-phase duration keys.
+func renderTraceInfo(ti TraceInfo) string {
+	var b strings.Builder
+	b.WriteString("trace total=")
+	b.WriteString(ti.Total.String())
+	b.WriteString(" dns=")
+	b.WriteString(ti.DNSLookup.String())
+	b.WriteString(" tcp=")
+	b.WriteString(ti.TCPConnect.String())
+	b.WriteString(" tls=")
+	b.WriteString(ti.TLSHandshake.String())
+	b.WriteString(" ttfb=")
+	b.WriteString(ti.TTFB.String())
+	b.WriteString(" server=")
+	b.WriteString(ti.Server.String())
+	b.WriteString(" attempt=")
+	b.WriteString(strconv.Itoa(ti.Attempt))
+	b.WriteString(" reused=")
+	b.WriteString(strconv.FormatBool(ti.Reused))
+	b.WriteString(" was_idle=")
+	b.WriteString(strconv.FormatBool(ti.WasIdle))
+	b.WriteString(" idle_time=")
+	b.WriteString(ti.IdleTime.String())
+	if ti.RemoteAddr != nil {
+		b.WriteString(" remote_addr=")
+		b.WriteString(ti.RemoteAddr.String())
+	}
+	return b.String()
 }

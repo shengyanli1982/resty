@@ -143,9 +143,13 @@ func (c *Client) Build() error {
 		// The transport freeze is an operator-visible state change, logged
 		// at Info V=0 (13-obs §2.2: "关键状态变化（Client 关闭、Transport
 		// 固化）"). logr.Discard() (the New default) makes this a no-op.
+		// Structured fields are restricted to the §2.3 whitelist: the
+		// wrapper count has no whitelisted name and §2.4 forbids folding
+		// values into the (literal-constant) message text, so it is
+		// omitted — the registered wrappers are observable through the
+		// HK-007 registration API itself (M3-05 review finding).
 		c.logger.Info("transport chain built",
 			"client_name", c.name,
-			"wrapper_count", len(c.transportWrappers),
 		)
 	})
 	// The freeze itself has no failure condition in v1; the only error Build

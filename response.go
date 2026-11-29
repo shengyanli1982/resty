@@ -45,9 +45,13 @@ type Response struct {
 	// data is never exposed — T-75), and a skipped decode (decodeSkipped)
 	// never sets it.
 	decoded bool
-	// M3-01: traceInfo TraceInfo value snapshot is added here together with
-	// the TraceInfo type and the TraceInfo() getter (10-arch §4.3, 11-api §4.4).
-	err error // engine-level error (not an HTTP status error)
+	// traceInfo is the immutable timing snapshot of the request (M3-01,
+	// 13-obs §4, 11-api §4.4). The engine writes it once, after the attempt
+	// completes and only when tracing was enabled via
+	// (*Request).EnableTraceInfo (snapshot wiring lands in M3-05); it stays
+	// zero-valued otherwise. Read via TraceInfo().
+	traceInfo TraceInfo
+	err       error // engine-level error (not an HTTP status error)
 }
 
 // newResponse builds a *Response. It is unexported and reserved for the
@@ -221,4 +225,19 @@ func (resp *Response) DecodeSkipped() bool {
 		return false
 	}
 	return resp.decodeSkipped
+}
+
+// TraceInfo returns the per-request timing snapshot (value copy, immutable)
+// collected through net/http/httptrace (11-api §4.4, 13-obs §4). Fields are
+// non-zero only when the request enabled tracing via
+// (*Request).EnableTraceInfo; otherwise the zero TraceInfo is returned. On
+// retried requests the snapshot reflects the final attempt (13-obs §4.2).
+// The returned value is detached from the Response: mutating it never
+// affects subsequent TraceInfo calls (T-137). TraceInfo is nil-safe (A2): a
+// nil Response returns the zero value.
+func (resp *Response) TraceInfo() TraceInfo {
+	if resp == nil {
+		return TraceInfo{}
+	}
+	return resp.traceInfo
 }

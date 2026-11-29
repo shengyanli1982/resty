@@ -186,6 +186,25 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 			d = retryAfter
 		}
 
+		// M3-05: the Info-level retry-decision line (13-obs §2.2: Info is the
+		// production-visible level and "retrying request" is its canonical
+		// example; §5.3 debug table confirms Info for 重试决策). Fires once
+		// per scheduled retry, before the backoff wait — so the timestamp
+		// reflects the decision, not the completed wait. Sink-gated (§2.1) so
+		// the discard logger never pays the kv/host/reason construction;
+		// field names per the §2.3 whitelist. max_attempts is the total
+		// attempt budget (retries + the first attempt), matching the 1-based
+		// attempt counter.
+		if c.logger.GetSink() != nil {
+			c.logger.Info("retrying request",
+				"method", r.method,
+				"host", metricsHostFor(r),
+				"attempt", attempt,
+				"max_attempts", maxRetries+1,
+				"backoff_ms", float64(d.Microseconds())/1000.0,
+				"reason", retryReason(resp, err))
+		}
+
 		// Step 13c: the wait is bounded by retryTimeout (withRetryTimeout,
 		// contract C-03) and aborts on total-context cancellation. The
 		// explicit timer is stopped on every exit so an aborted long
@@ -208,8 +227,32 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 		// Steps 13d/13e: the attempt counter advances with the loop; HK-005
 		// fires after the completed wait and before the next attempt with
 		// the 1-based number of completed attempts (T-10: sequence 1,2,…).
+		// M3-05: retries_total feeds at the same anchor point — one
+		// RecordRetry per scheduled retry (T-174: 2 retries → 2 calls); the
+		// exhausted/canceled exits above never reach it. nil recorder: one
+		// check, no call (T-171).
+		if c.metricsRecorder != nil {
+			c.metricsRecorder.RecordRetry(r.method, metricsHostFor(r), attempt)
+		}
 		c.notifyRetry(ctx, r, resp, err, attempt)
 	}
+}
+
+// retryReason renders the reason field of the Info retry line (13-obs §2.2/
+// §2.3): the error that drove the HK-004 decision when the attempt failed,
+// otherwise the response status line — condition-driven retries on
+// error-free responses (5xx/429 policies) report what the server sent. Both
+// are plain string reads, constructed only behind the logger sink gate
+// (13-obs §2.4). Empty when neither source exists (canceled-before-any-
+// response degenerate paths).
+func retryReason(resp *Response, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	if resp != nil && resp.rawResponse != nil {
+		return resp.Status()
+	}
+	return ""
 }
 
 // newAttemptContext builds the fresh per-attempt child context (11-api

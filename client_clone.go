@@ -68,6 +68,14 @@ func (c *Client) Clone() *Client {
 		responseBodyLimit:    c.responseBodyLimit,
 		allowHostOverride:    c.allowHostOverride,
 
+		// Observability (M3-04/M3-05, 11-api §2.1 copy-everything
+		// semantics): the recorder interface value copies by assignment —
+		// the clone reports into the same metrics backend — and the
+		// slow-hook threshold carries over so the clone warns exactly like
+		// the parent (0 disables the check on both).
+		metricsRecorder:   c.metricsRecorder,
+		slowHookThreshold: c.slowHookThreshold,
+
 		encoders: make(map[string]Encoder, len(c.encoders)),
 		decoders: make(map[string]Decoder, len(c.decoders)),
 		// closed intentionally left at its zero value: the clone is open.

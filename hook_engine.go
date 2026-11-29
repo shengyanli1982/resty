@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // Hook dispatch engine (10-arch §4.4, 12-perf §4, hook spec §4/§5.1).
@@ -36,16 +37,22 @@ import (
 //     deliberately do NOT check ctx: HK-003 must fire exactly on the
 //     cancellation path (hook spec §4.1.1 HK-003 trigger condition b, T-35).
 //   - Hot-path budget (12-perf §4.4, G-08): no reflection, no interface
-//     boxing, no fmt, no time.Now, no locks and no map lookups on the
-//     dispatch path. fmt.Errorf and *HookError construction happen only on
-//     the error/panic branches, which are cold by definition.
+//     boxing, no fmt, no locks and no map lookups on the dispatch path.
+//     time.Now is read ONLY while SetSlowHookThreshold is explicitly enabled
+//     — the single sanctioned exception (12-perf §4.4, hook spec §5.5.3);
+//     the M3-05 observation helpers (hookTimerStart/observeHookDispatch)
+//     stay level-gated before any parameter construction (13-obs §2.4) so
+//     the zero-configuration dispatch allocates nothing. fmt.Errorf and
+//     *HookError construction happen only on the error/panic branches, which
+//     are cold by definition.
 
 // hookNameForID maps a hook point ID (the HookIDXxx constants of hook.go) to
-// the human-readable hook name stored in HookError.HookName (11-api §7.3).
-// It runs only while constructing a *HookError, i.e. on the error/panic cold
-// path, never during a successful dispatch; a switch keeps the lookup free
-// of maps (G-08). Unknown IDs fall back to the ID itself so HookName is
-// never empty.
+// the human-readable hook name stored in HookError.HookName (11-api §7.3) and
+// in the hook_name log field (13-obs §2.3). It runs only while constructing a
+// *HookError or a log line — i.e. on the error/panic cold path or behind a
+// level gate, never during an ungated successful dispatch; a switch keeps the
+// lookup free of maps (G-08). Unknown IDs fall back to the ID itself so
+// HookName is never empty.
 func hookNameForID(hookID string) string {
 	switch hookID {
 	case HookIDOnBeforeRequest:
@@ -56,8 +63,91 @@ func hookNameForID(hookID string) string {
 		return "OnRequestBuilt"
 	case HookIDOnAfterDecode:
 		return "OnAfterDecode"
+	case HookIDOnError:
+		return "OnError"
+	case HookIDOnRetry:
+		return "OnRetry"
+	case HookIDOnPanic:
+		return "OnPanic"
 	default:
 		return hookID
+	}
+}
+
+// hookTimerStart returns the start timestamp of one hook dispatch
+// observation (M3-05 slow-hook warning). time.Now is read ONLY while the
+// slow-hook threshold is explicitly enabled via SetSlowHookThreshold — the
+// single sanctioned exception to the dispatch-path timing ban (12-perf §4.4,
+// hook spec §5.5.3: "计时 MUST 仅在显式开启 SetSlowHookThreshold … 时执行；
+// 默认关闭"). The default zero threshold returns the zero Time, so an
+// unconfigured client never pays a clock read (G-08).
+func (c *Client) hookTimerStart() time.Time {
+	if c.slowHookThreshold > 0 {
+		return time.Now()
+	}
+	return time.Time{}
+}
+
+// observeHookDispatch closes the observation of one hook dispatch (M3-05):
+//
+//   - the V(1) slow-hook warning when timing is active and the dispatch
+//     exceeded SetSlowHookThreshold (hook spec §5.2.1/§8.1.2: a slow hook is
+//     a V(1) "值得注意的异常/降级" event, NOT an Error — the request itself
+//     did not fail);
+//   - the V(2) "hook dispatched" trace line (13-obs §2.2 V(2) row), carrying
+//     duration_us only while timing is active — without the threshold there
+//     is no sanctioned clock read to measure it (12-perf §4.4).
+//
+// Both lines are level-gated BEFORE any parameter construction (13-obs §2.4)
+// and every field name comes from the §2.3 whitelist. A zero-configuration
+// client (discard logger, threshold 0) pays a few scalar checks and
+// allocates nothing, preserving the zero-hook dispatch redline (B6, G-08).
+func (c *Client) observeHookDispatch(start time.Time, hookID string, index int, level string) {
+	timed := !start.IsZero()
+	var elapsed time.Duration
+	if timed {
+		elapsed = time.Since(start)
+		if elapsed > c.slowHookThreshold && c.logger.V(1).Enabled() {
+			c.logger.V(1).Info("slow hook detected",
+				"hook_id", hookID,
+				"hook_name", hookNameForID(hookID),
+				"level", level,
+				"index", index,
+				"duration_ms", float64(elapsed.Microseconds())/1000.0)
+		}
+	}
+	if v2 := c.logger.V(2); v2.Enabled() {
+		if timed {
+			v2.Info("hook dispatched",
+				"hook_id", hookID,
+				"hook_name", hookNameForID(hookID),
+				"level", level,
+				"index", index,
+				"duration_us", float64(elapsed.Microseconds()))
+		} else {
+			v2.Info("hook dispatched",
+				"hook_id", hookID,
+				"hook_name", hookNameForID(hookID),
+				"level", level,
+				"index", index)
+		}
+	}
+}
+
+// logHookPanic emits the Error line of the hook panic path (hook spec §5.1.2
+// PANIC PATH: after HK-006 ran, logr.Error with the hook coordinates; 13-obs
+// §2.2 "Hook panic" — this is the M2-03 deferred log item). Sink-gated per
+// §2.1; field names per the §2.3 whitelist — the recovered value travels
+// inside the err argument (the *HookError wrap on pipeline hooks, a plain
+// fmt wrap on the void event hooks), so no non-whitelisted kv key is needed.
+// Cold path by definition: recovered panics only.
+func (c *Client) logHookPanic(err error, hookID string, index int, level string) {
+	if c.logger.GetSink() != nil {
+		c.logger.Error(err, "resty: hook panic",
+			"hook_id", hookID,
+			"hook_name", hookNameForID(hookID),
+			"level", level,
+			"index", index)
 	}
 }
 
@@ -211,21 +301,22 @@ func (c *Client) dispatchAfterDecodeHooks(ctx context.Context, req *Request, res
 		return // zero-hook fast path
 	}
 	if c.reverseResponseHooks {
-		// Reverse: Request-level back to front, then Client-level.
+		// Reverse: Request-level back to front, then Client-level. Index
+		// stays the logical global index (clientLen + requestIdx, T-60).
 		for j := len(rh) - 1; j >= 0; j-- {
-			c.safeCallAfterDecodeHook(ctx, rh[j], req, resp, result, decodeErr)
+			c.safeCallAfterDecodeHook(ctx, rh[j], req, resp, result, decodeErr, HookIDOnAfterDecode, len(ch)+j, "request")
 		}
 		for i := len(ch) - 1; i >= 0; i-- {
-			c.safeCallAfterDecodeHook(ctx, ch[i], req, resp, result, decodeErr)
+			c.safeCallAfterDecodeHook(ctx, ch[i], req, resp, result, decodeErr, HookIDOnAfterDecode, i, "client")
 		}
 		return
 	}
 	// Forward (escape hatch): Client-level first, registration order.
-	for _, h := range ch {
-		c.safeCallAfterDecodeHook(ctx, h, req, resp, result, decodeErr)
+	for i, h := range ch {
+		c.safeCallAfterDecodeHook(ctx, h, req, resp, result, decodeErr, HookIDOnAfterDecode, i, "client")
 	}
-	for _, h := range rh {
-		c.safeCallAfterDecodeHook(ctx, h, req, resp, result, decodeErr)
+	for j, h := range rh {
+		c.safeCallAfterDecodeHook(ctx, h, req, resp, result, decodeErr, HookIDOnAfterDecode, len(ch)+j, "request")
 	}
 }
 
@@ -240,11 +331,14 @@ func (c *Client) dispatchAfterDecodeHooks(ctx context.Context, req *Request, res
 // §4.3.2): req and err are non-nil; resp may be nil. Cleanup (body drained
 // and closed) happens in an outer frame BEFORE this call (§5.4.1, T-50).
 func (c *Client) notifyError(ctx context.Context, req *Request, resp *Response, err error) {
-	for _, h := range c.onError {
-		c.safeCallErrorHook(ctx, h, req, resp, err)
+	ch := c.onError
+	// Segments keep the logical global Index convention (clientLen +
+	// requestIdx, T-60) for the M3-05 observation lines.
+	for i, h := range ch {
+		c.safeCallErrorHook(ctx, h, req, resp, err, HookIDOnError, i, "client")
 	}
-	for _, h := range req.reqOnError {
-		c.safeCallErrorHook(ctx, h, req, resp, err)
+	for j, h := range req.reqOnError {
+		c.safeCallErrorHook(ctx, h, req, resp, err, HookIDOnError, len(ch)+j, "request")
 	}
 }
 
@@ -259,11 +353,13 @@ func (c *Client) notifyError(ctx context.Context, req *Request, resp *Response, 
 // (§4.1.1 HK-005 "ctx 取消", T-35) and at the top of the retry loop
 // (§5.1.2 step 4), both owned by retry.go (M2-07).
 func (c *Client) notifyRetry(ctx context.Context, req *Request, resp *Response, err error, attempt int) {
-	for _, h := range c.onRetry {
-		c.safeCallRetryHook(ctx, h, req, resp, err, attempt)
+	ch := c.onRetry
+	// Logical global Index convention (clientLen + requestIdx, T-60).
+	for i, h := range ch {
+		c.safeCallRetryHook(ctx, h, req, resp, err, attempt, HookIDOnRetry, i, "client")
 	}
-	for _, h := range req.reqOnRetry {
-		c.safeCallRetryHook(ctx, h, req, resp, err, attempt)
+	for j, h := range req.reqOnRetry {
+		c.safeCallRetryHook(ctx, h, req, resp, err, attempt, HookIDOnRetry, len(ch)+j, "request")
 	}
 }
 
@@ -279,8 +375,8 @@ func (c *Client) notifyRetry(ctx context.Context, req *Request, resp *Response, 
 // conversion to *HookError (pipeline hooks) or the swallow (event hooks) is
 // decided by the caller's safeCallXxx guard, not here.
 func (c *Client) notifyPanic(ctx context.Context, req *Request, recovered any) {
-	for _, h := range c.onPanic {
-		c.safeCallPanicHook(ctx, h, req, recovered)
+	for i, h := range c.onPanic {
+		c.safeCallPanicHook(ctx, h, req, recovered, i)
 	}
 }
 
@@ -299,10 +395,14 @@ func (c *Client) safeCallRequestHook(ctx context.Context, h RequestHook, req *Re
 		if r := recover(); r != nil {
 			hookErr := &HookError{HookID: hookID, HookName: hookNameForID(hookID), Index: index, Level: level, Panicked: true, Err: fmt.Errorf("panic: %v", r)}
 			c.notifyPanic(ctx, req, r)
+			c.logHookPanic(hookErr, hookID, index, level)
 			err = hookErr
 		}
 	}()
-	if callErr := h(ctx, req); callErr != nil {
+	start := c.hookTimerStart()
+	callErr := h(ctx, req)
+	c.observeHookDispatch(start, hookID, index, level)
+	if callErr != nil {
 		return &HookError{HookID: hookID, HookName: hookNameForID(hookID), Index: index, Level: level, Panicked: false, Err: callErr}
 	}
 	return nil
@@ -319,10 +419,14 @@ func (c *Client) safeCallRawRequestHook(ctx context.Context, h RawRequestHook, h
 		if r := recover(); r != nil {
 			hookErr := &HookError{HookID: hookID, HookName: hookNameForID(hookID), Index: index, Level: level, Panicked: true, Err: fmt.Errorf("panic: %v", r)}
 			c.notifyPanic(ctx, req, r)
+			c.logHookPanic(hookErr, hookID, index, level)
 			err = hookErr
 		}
 	}()
-	if callErr := h(ctx, httpReq); callErr != nil {
+	start := c.hookTimerStart()
+	callErr := h(ctx, httpReq)
+	c.observeHookDispatch(start, hookID, index, level)
+	if callErr != nil {
 		return &HookError{HookID: hookID, HookName: hookNameForID(hookID), Index: index, Level: level, Panicked: false, Err: callErr}
 	}
 	return nil
@@ -339,10 +443,14 @@ func (c *Client) safeCallResponseHook(ctx context.Context, h ResponseHook, req *
 		if r := recover(); r != nil {
 			hookErr := &HookError{HookID: hookID, HookName: hookNameForID(hookID), Index: index, Level: level, Panicked: true, Err: fmt.Errorf("panic: %v", r)}
 			c.notifyPanic(ctx, req, r)
+			c.logHookPanic(hookErr, hookID, index, level)
 			err = hookErr
 		}
 	}()
-	if callErr := h(ctx, req, resp); callErr != nil {
+	start := c.hookTimerStart()
+	callErr := h(ctx, req, resp)
+	c.observeHookDispatch(start, hookID, index, level)
+	if callErr != nil {
 		return &HookError{HookID: hookID, HookName: hookNameForID(hookID), Index: index, Level: level, Panicked: false, Err: callErr}
 	}
 	return nil
@@ -350,55 +458,78 @@ func (c *Client) safeCallResponseHook(ctx context.Context, h ResponseHook, req *
 
 // safeCallAfterDecodeHook invokes one HK-011 hook behind a recover guard.
 // HK-011 is void and cannot short-circuit: a panic is recovered, reported to
-// HK-006 and swallowed — the decoded result and the final return value stay
-// untouched and the caller continues with the remaining hooks (hook spec
-// §4.1.1 HK-011 "recover → 继续执行后续 HK-011 Hook + 触发 HK-006"). No
-// *HookError is constructed on this path because nothing is propagated.
-func (c *Client) safeCallAfterDecodeHook(ctx context.Context, h AfterDecodeHook, req *Request, resp *Response, result any, decodeErr error) {
+// HK-006, logged at Error (13-obs §2.2 "Hook panic") and swallowed — the
+// decoded result and the final return value stay untouched and the caller
+// continues with the remaining hooks (hook spec §4.1.1 HK-011 "recover →
+// 继续执行后续 HK-011 Hook + 触发 HK-006"). No *HookError is constructed on
+// this path because nothing is propagated. hookID/index/level feed the M3-05
+// observation (slow-hook warning + V(2) trace) and the panic log line.
+func (c *Client) safeCallAfterDecodeHook(ctx context.Context, h AfterDecodeHook, req *Request, resp *Response, result any, decodeErr error, hookID string, index int, level string) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.notifyPanic(ctx, req, r)
+			c.logHookPanic(fmt.Errorf("panic: %v", r), hookID, index, level)
 		}
 	}()
+	start := c.hookTimerStart()
 	h(ctx, req, resp, result, decodeErr)
+	c.observeHookDispatch(start, hookID, index, level)
 }
 
 // safeCallErrorHook invokes one HK-003 hook behind a recover guard. Void
-// event: a panic is recovered, reported to HK-006 and swallowed; the final
-// error of the request is never modified and the caller continues with the
-// remaining OnError hooks (hook spec §4.1.1 HK-003 "recover → 继续执行后续
-// OnError Hook + 触发 HK-006", §4.3.3).
-func (c *Client) safeCallErrorHook(ctx context.Context, h ErrorHook, req *Request, resp *Response, err error) {
+// event: a panic is recovered, reported to HK-006, logged at Error and
+// swallowed; the final error of the request is never modified and the caller
+// continues with the remaining OnError hooks (hook spec §4.1.1 HK-003
+// "recover → 继续执行后续 OnError Hook + 触发 HK-006", §4.3.3).
+// hookID/index/level feed the M3-05 observation and the panic log line.
+func (c *Client) safeCallErrorHook(ctx context.Context, h ErrorHook, req *Request, resp *Response, err error, hookID string, index int, level string) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.notifyPanic(ctx, req, r)
+			c.logHookPanic(fmt.Errorf("panic: %v", r), hookID, index, level)
 		}
 	}()
+	start := c.hookTimerStart()
 	h(ctx, req, resp, err)
+	c.observeHookDispatch(start, hookID, index, level)
 }
 
 // safeCallRetryHook invokes one HK-005 hook behind a recover guard. Void
-// event: a panic is recovered, reported to HK-006 and swallowed; the retry
-// loop is never interrupted and the caller continues with the remaining
-// OnRetry hooks (hook spec §4.1.1 HK-005 "recover → 继续后续 Hook + 触发
-// HK-006；MUST NOT 中断重试循环").
-func (c *Client) safeCallRetryHook(ctx context.Context, h RetryHook, req *Request, resp *Response, err error, attempt int) {
+// event: a panic is recovered, reported to HK-006, logged at Error and
+// swallowed; the retry loop is never interrupted and the caller continues
+// with the remaining OnRetry hooks (hook spec §4.1.1 HK-005 "recover →
+// 继续后续 Hook + 触发 HK-006；MUST NOT 中断重试循环"). hookID/index/level
+// feed the M3-05 observation and the panic log line.
+func (c *Client) safeCallRetryHook(ctx context.Context, h RetryHook, req *Request, resp *Response, err error, attempt int, hookID string, index int, level string) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.notifyPanic(ctx, req, r)
+			c.logHookPanic(fmt.Errorf("panic: %v", r), hookID, index, level)
 		}
 	}()
+	start := c.hookTimerStart()
 	h(ctx, req, resp, err, attempt)
+	c.observeHookDispatch(start, hookID, index, level)
 }
 
 // safeCallPanicHook invokes one HK-006 hook behind the second-level recover
 // guard. A PanicHook that panics itself is recovered again and the panic is
 // swallowed — HK-006 is NOT triggered a second time (anti-recursion, hook
 // spec §4.1.1 HK-006 "防递归", T-13) — and the caller continues with the
-// remaining PanicHooks. The recovered value never escapes this frame.
-func (c *Client) safeCallPanicHook(ctx context.Context, h PanicHook, req *Request, recovered any) {
+// remaining PanicHooks. The recovered value never escapes this frame, but
+// the swallow MUST still leave a diagnostic trace: the second-level guard
+// logs the panic at Error (hook spec §4.1.1 HK-006 "吞掉并记日志" — the
+// M2-03 deferred log item). index feeds the log line and the M3-05
+// observation; HK-006 is client-level only, so level is the constant
+// "client".
+func (c *Client) safeCallPanicHook(ctx context.Context, h PanicHook, req *Request, recovered any, index int) {
 	defer func() {
-		_ = recover() // second-level guard: swallow, never re-notify HK-006
+		if r := recover(); r != nil {
+			// Second-level guard: swallow, never re-notify HK-006.
+			c.logHookPanic(fmt.Errorf("panic: %v", r), HookIDOnPanic, index, "client")
+		}
 	}()
+	start := c.hookTimerStart()
 	h(ctx, req, recovered)
+	c.observeHookDispatch(start, HookIDOnPanic, index, "client")
 }

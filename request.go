@@ -15,14 +15,9 @@ import (
 // A *Request is single-use and NOT safe for concurrent use: each goroutine
 // must build its own via Client.R().
 //
-// M1 scope (00-dev-plan M1-06, guardrail G-07): this struct carries only the
-// fields needed to build and execute a plain request. Request-level Hook
-// slices arrive in M2-01, traceInfo in M3-01, and files/multipartFields in
-// M3-06; they are intentionally absent here.
-//
-// All map/slice sub-objects (header, queryParams, cookies, pathParams) are
-// lazily initialized on first Set so that a GET with no header/query stays at
-// zero extra allocations (12-perf §2.1).
+// All map/slice sub-objects (header, queryParams, cookies, pathParams,
+// files, multipartFields) are lazily initialized on first Set so that a GET
+// with no header/query stays at zero extra allocations (12-perf §2.1).
 type Request struct {
 	client *Client // back-reference for reading Client-level config
 
@@ -34,11 +29,18 @@ type Request struct {
 	cookies     []*http.Cookie    // lazily initialized; appended per SetCookie
 	pathParams  map[string]string // lazily initialized; {name} template values
 
-	// Body. Exactly one representation is populated by the body setters.
-	body         any       // raw body pending encoding
-	bodyBytes    []byte    // encoded bytes (replayable across retries)
-	bodyStream   io.Reader // streaming body (non-replayable, disables retry)
-	isBodyStream bool      // true when the body was set via a stream
+	// Body. Exactly one representation is populated by the body setters;
+	// when files/multipartFields are non-empty the multipart representation
+	// wins over all of them (request_multipart.go, M3-06).
+	body       any       // raw body pending encoding
+	bodyBytes  []byte    // encoded bytes (replayable across retries)
+	bodyStream io.Reader // streaming body (non-replayable, disables retry)
+	// isBodyStream flags the body as non-replayable: set by the stream body
+	// setters and by the multipart setters (files/fields stream from one-shot
+	// sources; the engine installs the pipe reader at build time, so the
+	// field may be true while bodyStream is still nil). The retry loop's
+	// ErrBodyStreamNoRetry short-circuit keys off it (12-perf §7.1).
+	isBodyStream bool
 
 	// Auth is expressed through the Authorization header (SetBasicAuth /
 	// SetBearerAuthToken in request_auth.go); there is no dedicated field
@@ -53,6 +55,16 @@ type Request struct {
 	// Decode targets.
 	result any // decode target for a successful (2xx) response
 	error_ any // decode target for a non-2xx response
+
+	// File upload (M3-06, 10-arch §4.2, 11-api §3.2): the multipart/form-data
+	// representation, populated exclusively by the setters in
+	// request_multipart.go. Both slices stay nil until the first Set call
+	// (12-perf §2.1: a non-multipart request pays zero allocations for them);
+	// when non-empty the engine streams a multipart body that wins over every
+	// other body representation, bypassing the Codec registry (roadmap §9.16:
+	// form/multipart never route through the encoder lookup).
+	files           []File           // file parts (SetFile/SetFileFromReader/SetFiles)
+	multipartFields []MultipartField // custom per-part Content-Type sections (SetMultipartField)
 
 	// Request-level hook slices (10-arch §4.2, M2-01): they extend the
 	// client-level registries for this request only. The engine never copies
@@ -71,8 +83,18 @@ type Request struct {
 
 	// Debug controls. Pre-seeded in M1 per guardrail G-07; consumed when
 	// request_debug.go lands (00-dev-plan M3-02).
-	debug      bool //nolint:unused // enable per-request debug logging; wired in M3-02 (request_debug.go SetDebug)
-	curlOutput bool //nolint:unused // print the equivalent curl command; wired in M3-02 (request_debug.go EnableCurlOutput)
+	debug      bool // enable per-request debug logging (request_debug.go SetDebug)
+	curlOutput bool // print the equivalent curl command (request_debug.go EnableCurlOutput)
+
+	// Trace controls (M3-01, 13-obs §4): per-request httptrace collection.
+	// enableTrace stays false unless (*Request).EnableTraceInfo flips it;
+	// while false the engine never constructs a clientTrace, so the default
+	// path keeps zero allocations (G-08). When enabled, the engine stores
+	// the per-request collector in traceInfo and, after the attempt
+	// completes, writes its snapshot into Response.traceInfo (wired in
+	// M3-05).
+	enableTrace bool         // opt in to httptrace collection; set by EnableTraceInfo, consumed by the engine (M3-05)
+	traceInfo   *clientTrace //nolint:unused // per-request trace collector; wired in M3-05 (engine)
 
 	retryCount *int // nil = inherit the Client-level retry count; resolved in retry.go (executeWithRetry)
 
@@ -236,5 +258,19 @@ func (r *Request) SetResult(v any) *Request {
 // (11-api §3.2).
 func (r *Request) SetError(v any) *Request {
 	r.error_ = v
+	return r
+}
+
+// EnableTraceInfo opts this request into net/http/httptrace collection
+// (11-api §3.8, 13-obs §4.2). Tracing is off by default so the standard
+// request path stays allocation-free; enabling it costs exactly one extra
+// allocation per request — the per-request clientTrace collector the engine
+// injects into the request context (G-08, 13-obs §4.2).
+//
+// Once the attempt completes, the engine snapshots the timing breakdown
+// onto the Response, readable via (*Response).TraceInfo; on retried
+// requests the snapshot reflects the final attempt (13-obs §4.2).
+func (r *Request) EnableTraceInfo() *Request {
+	r.enableTrace = true
 	return r
 }

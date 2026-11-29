@@ -31,10 +31,11 @@ const Version = "1.0.0"
 // §4.3). Close (added in M3-04) is the only runtime write, performed via the
 // atomic closed flag.
 //
-// The field set is complete through M2 (hook registries, retry behavior,
-// transport decoration chain, build state and the deferred configuration
-// error channel); metricsRecorder/slowHookThreshold arrive in M3-04
-// (00-dev-plan G-07/D-03).
+// The field set is complete through M3-04: on top of the M2 additions (hook
+// registries, retry behavior, transport decoration chain, build state and
+// the deferred configuration error channel) it carries the observability
+// configuration (metricsRecorder/slowHookThreshold, 00-dev-plan G-07/D-03)
+// consumed by the engine from M3-05 on.
 type Client struct {
 	// Basic configuration.
 	baseURL    string
@@ -134,9 +135,25 @@ type Client struct {
 	responseBodyLimit    int64
 	allowHostOverride    bool
 
+	// Observability (M3-04, 13-obs §1/§3, CFG-001). metricsRecorder
+	// receives the per-request metric events; nil (default) disables
+	// metrics entirely — every recording site nil-checks the recorder
+	// first, so the disabled path stays zero-overhead (13-obs design
+	// principle 1). Written by SetMetricsRecorder during the construction
+	// phase and read-only at runtime (A5).
+	metricsRecorder MetricsRecorder
+
+	// slowHookThreshold bounds a single hook dispatch (11-api §2.2 escape
+	// switch): when positive, the hook engine times each dispatch — the
+	// only place time.Now() is allowed on the dispatch path (12-perf §4.3)
+	// — and warns through the logger when a hook exceeds the threshold.
+	// 0 (default) disables the slow-hook warning and its timing cost.
+	slowHookThreshold time.Duration
+
 	// Lifecycle: written by Close via atomic CAS and checked by the engine
-	// on every request (wired in M3-04; requests after Close fail with
-	// ErrClientClosed).
+	// on every request; requests issued after Close fail fast with
+	// ErrClientClosed (11-api §2.5). The atomic flag makes Close safe to
+	// call concurrently with in-flight requests (T-117).
 	closed atomic.Bool
 }
 
@@ -415,6 +432,41 @@ func (c *Client) SetRetryConditionExhaustive(exhaustive bool) *Client {
 	return c
 }
 
+// SetLogger injects the structured logger every resty log line flows
+// through (CFG-003, 13-obs §2.1). The New default is logr.Discard(), so
+// logging is zero-overhead until a real logger is injected; logr's
+// zero-value Logger (nil sink) is equally safe — all logging call sites
+// no-op on it (13-obs §2.1 zero-value safety). Per A7 the setter never
+// validates: like every configuration setter it belongs to the
+// construction phase (A5) and simply stores the value.
+func (c *Client) SetLogger(l logr.Logger) *Client {
+	c.logger = l
+	return c
+}
+
+// SetMetricsRecorder injects the metrics sink (CFG-001, 13-obs §1/§3.2);
+// concrete implementations such as the restyprom recorder satisfy the
+// zero-dependency MetricsRecorder interface. Passing nil — the default —
+// disables metrics recording entirely: every recording site nil-checks
+// the recorder before calling it, so the disabled path costs nothing
+// (13-obs design principle 1). Implementations MUST be concurrency-safe:
+// the engine invokes them from arbitrary request goroutines.
+func (c *Client) SetMetricsRecorder(r MetricsRecorder) *Client {
+	c.metricsRecorder = r
+	return c
+}
+
+// SetSlowHookThreshold sets the duration above which a single hook
+// dispatch is reported as slow through the logger (11-api §2.2 behavior
+// escape switch). 0 — the default — disables the slow-hook warning; only
+// while the threshold is positive does the hook engine pay the time.Now()
+// timing cost on the dispatch path (12-perf §4.3). Per A7 the setter never
+// validates; the value is consumed as-is by the engine's threshold check.
+func (c *Client) SetSlowHookThreshold(d time.Duration) *Client {
+	c.slowHookThreshold = d
+	return c
+}
+
 // recordDeferredError stores err on the client's deferred configuration
 // error channel and emits the logr.Error line required by hook spec §6.1.3
 // (post-freeze registration: record c.err + Error log; the next Do() returns
@@ -479,4 +531,43 @@ func (c *Client) Head(url string) (*Response, error) {
 // Options issues an OPTIONS request to url. Semantics match Get.
 func (c *Client) Options(url string) (*Response, error) {
 	return c.R().execute(http.MethodOptions, url)
+}
+
+// Close releases the resources held by the underlying *http.Client: it
+// closes the idle keep-alive connections so their resident per-connection
+// goroutines can exit (11-api §2.5, 15-eco §4.1; every persistent
+// connection derives two of them, R3 §3.1.2). It matches the gs
+// graceful-shutdown handler signature func() — no error, no context,
+// non-blocking — and is intended for sig.RegisterCancelHandles(client.Close)
+// (15-eco §4.3).
+//
+// Semantics:
+//
+//   - Idempotent: the atomic CAS guarantees the release body runs exactly
+//     once; every later call returns immediately and MUST NOT panic
+//     (T-113).
+//   - Requests issued after Close fail fast with ErrClientClosed, checked
+//     at the execute entry (11-api §2.5, T-114).
+//   - In-flight requests are NOT interrupted by Close; cancelling them is
+//     the job of their context (15-eco §4.1: graceful shutdown propagates
+//     gs.GetStopContext() through Request.SetContext, not through Close).
+//   - Safe to call concurrently with requests (T-117): the closed flag is
+//     atomic and every other field Close reads (httpClient, logger, name)
+//     is read-only after the construction phase (A5).
+//
+// MUST NOT release anything beyond the idle connections (15-eco §4.1,
+// P7/T-116): when the *http.Client was injected via SetHTTPClient its
+// lifecycle belongs to the caller — Close never closes that client
+// wholesale, never nils its Transport and never touches any of its other
+// fields; the only call made on it is CloseIdleConnections, which returns
+// immediately without waiting for in-flight requests.
+func (c *Client) Close() {
+	if !c.closed.CompareAndSwap(false, true) {
+		return // already closed: idempotent no-op (T-113)
+	}
+	c.httpClient.CloseIdleConnections()
+	// Client shutdown is an operator-visible state change, logged at Info
+	// V=0 (13-obs §2.2: "关键状态变化（Client 关闭、Transport 固化）").
+	// The New default logr.Discard() makes this a no-op.
+	c.logger.Info("client closed", "client_name", c.name)
 }
