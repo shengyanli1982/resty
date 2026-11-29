@@ -1,0 +1,48 @@
+# Nightly fuzz workflow (docs/design/14-testing-strategy.md sec 2.4 / sec 6.2 Stage 4).
+#
+# Non-blocking for PRs: triggered by a nightly schedule only (plus manual
+# dispatch for debugging). When a fuzz target crashes, this workflow FAILS and
+# GitHub notifies watchers/subscribers - per plan, no extra issue-creation
+# action is introduced.
+#
+# Notes:
+#   - `go test -fuzz` requires exactly one package, so the target package is
+#     "." (the root module), NOT "./...".
+#   - Targets that do not exist yet (before M1/M2) degrade gracefully:
+#     Go prints "warning: no fuzz tests to fuzz" and exits 0.
+
+name: Nightly Fuzz
+
+on:
+  schedule:
+    # 17:30 UTC daily (~01:30 Asia/Shanghai); non-round minute per GitHub
+    # guidance to avoid scheduled-run congestion at the top of the hour.
+    - cron: "30 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz targets (5 x 60s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Run 5 fuzz targets, 60s each
+        shell: bash
+        run: |
+          # Run every target even if an earlier one crashes, so a single
+          # nightly run surfaces all failures; aggregate the exit status.
+          status=0
+          for target in FuzzURLBuild FuzzJSONDecode FuzzContentTypeRouting FuzzHeaderMerge FuzzRetryCondition; do
+            echo "=== Fuzzing ${target} (60s) ==="
+            go test -fuzz="${target}" -fuzztime=60s . || status=1
+          done
+          exit "${status}"
