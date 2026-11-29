@@ -3,11 +3,18 @@ package resty
 import (
 	"net/http"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 )
+
+// Version is the resty library version (hook spec §6.2: the constant MUST
+// exist for plugins and log annotations). Plugins MAY compare it in a
+// CompatibleWith(restyVersion) check; the engine itself performs no version
+// negotiation in v1 (§6.2: compile-time type checking suffices, N2).
+const Version = "1.0.0"
 
 // Client is the core entry point of resty. It holds all configuration, the
 // codec registries and the underlying *http.Client, creates requests via R
@@ -24,9 +31,10 @@ import (
 // §4.3). Close (added in M3-04) is the only runtime write, performed via the
 // atomic closed flag.
 //
-// This is the M1 field set (00-dev-plan G-07/D-03): fields whose types are
-// defined in later milestones are added there — hook registries and retry
-// function fields in M2-01, metricsRecorder/slowHookThreshold in M3-04.
+// The field set is complete through M2 (hook registries, retry behavior,
+// transport decoration chain, build state and the deferred configuration
+// error channel); metricsRecorder/slowHookThreshold arrive in M3-04
+// (00-dev-plan G-07/D-03).
 type Client struct {
 	// Basic configuration.
 	baseURL    string
@@ -53,6 +61,65 @@ type Client struct {
 	// retryCount is the number of retries after the first attempt
 	// (0 = no retry). Requests may override it via (*Request).SetRetryCount.
 	retryCount int
+
+	// Retry behavior beyond the plain count (10-arch §4.1, M2-01).
+	// retryConditions holds the HK-004 predicates that OR-reduce to the
+	// retry decision; backoffFunc computes the wait before each retry (nil
+	// selects DefaultBackoff when retries run, retry.go);
+	// retryConditionExhaustive is the escape hatch of hook spec §6.4.2a:
+	// false (default) allows OR early-exit after the first true condition,
+	// true forces every condition to be evaluated before the OR aggregate.
+	retryConditions          []RetryConditionFunc
+	backoffFunc              BackoffFunc
+	retryConditionExhaustive bool
+
+	// Default-backoff parameters (15-eco §2.2/§2.5, M2-08): SetRetryWaitTime
+	// and SetRetryMaxWaitTime compose backoffFunc as JitterBackoff(wait, max,
+	// defaultRetryJitterRatio) — the DefaultBackoff strategy parameterized by
+	// the two setters. A zero value selects the library default of the
+	// corresponding parameter (retry.NewConfig alignment: 500ms / 30s).
+	retryWaitTime    time.Duration
+	retryMaxWaitTime time.Duration
+
+	// Hook registries, Layer 1 (business semantics, 10-arch §4.1). All
+	// slices stay nil until the first registration (M2-05 client_hook.go)
+	// and are dispatched by the hook engine (M2-03) via segmented iteration
+	// over the client- and request-level slices — never copied per request.
+	onBeforeRequest []RequestHook     // HK-001: per attempt, before the request is sent
+	onRequestBuilt  []RawRequestHook  // HK-010: per attempt, after *http.Request is built
+	onAfterResponse []ResponseHook    // HK-002: after body buffering, before decode
+	onError         []ErrorHook       // HK-003: once, on final failure
+	onRetry         []RetryHook       // HK-005: after backoff, before the next attempt
+	onPanic         []PanicHook       // HK-006: on recovered hook/middleware panic
+	onAfterDecode   []AfterDecodeHook // HK-011: after decode, before returning resp
+
+	// Transport decoration chain, Layer 2 (HK-007, 10-arch §4.6): wrappers
+	// compose as W1(W2(W3(base))) and are frozen into httpClient.Transport
+	// when buildTransport runs (M2-06 client_transport.go Build).
+	transportWrappers []TransportWrapper
+
+	// Build state (M2-06, 12-perf §4.3): buildOnce makes Build idempotent —
+	// the decorated transport chain is computed and installed exactly once,
+	// even when concurrent first requests trigger the implicit build (T-85,
+	// T-102). built records that the freeze happened, so registrations
+	// afterwards are rejected (T-86 negative assertion; A5:
+	// Hook/Codec/TransportWrapper registration is construction-phase only).
+	// Both fields are written inside buildOnce.Do and read by registration
+	// setters, which per A5 never race the first request.
+	buildOnce sync.Once
+	built     bool
+
+	// Deferred configuration error channel (hook spec §6.1.3/§6.5.5, T-17,
+	// M2-08): a registration rejected after the Build freeze (WrapTransport
+	// on a frozen chain) records the failure here via recordDeferredError;
+	// Build returns it and every subsequent execution short-circuits with it
+	// ("the next Do() returns the recorded error"). The error is sticky —
+	// never consumed or cleared — because a frozen chain cannot be repaired
+	// (§6.4.4: the caller MUST derive a new Client via Clone) and because
+	// the execute path stays a pure reader of client state (A5: no runtime
+	// writes, no locks). Written on the (misuse) registration path, read by
+	// Build/execute; Clone deliberately does not inherit it.
+	err error
 
 	// Codec registries keyed by canonical lowercase MIME type (11-api §6,
 	// CFG-004). Written at construction time via SetEncoder/SetDecoder and
@@ -247,6 +314,118 @@ func (c *Client) SetTotalTimeout(d time.Duration) *Client {
 func (c *Client) SetRetryTimeout(d time.Duration) *Client {
 	c.retryTimeout = d
 	return c
+}
+
+// SetRetryCount sets the number of retries after the first attempt
+// (15-eco §2.2: aligned with retry.Config.WithAttempts — n excludes the
+// first request, so SetRetryCount(3) issues at most 4 requests). 0 disables
+// retries (default); a negative count is normalized to 0 by the retry loop
+// (T-72: never loop forever). Retries only actually run when at least one
+// HK-004 retry condition is registered — the count is the budget, the
+// conditions are the trigger.
+func (c *Client) SetRetryCount(n int) *Client {
+	c.retryCount = n
+	return c
+}
+
+// SetRetryWaitTime sets the base backoff interval of the default retry
+// backoff (15-eco §2.2: aligned with retry.Config.WithInitDelay; §2.5
+// example). It composes the client backoffFunc as JitterBackoff(waitTime,
+// maxWaitTime, defaultRetryJitterRatio) — the DefaultBackoff strategy
+// parameterized by the two wait setters — so calling it replaces any
+// previously installed backoff function, including one set via
+// SetBackoffFunc (last setter wins). d <= 0 selects the 500ms library
+// default (retry.NewConfig alignment). The server's Retry-After hint and
+// the retryTimeout wait cap are applied by the retry loop on top of the
+// computed backoff (15-eco §2.3, T-159) and are unaffected by this setter.
+func (c *Client) SetRetryWaitTime(d time.Duration) *Client {
+	c.retryWaitTime = d
+	c.composeWaitTimeBackoff()
+	return c
+}
+
+// SetRetryMaxWaitTime sets the upper bound of the default retry backoff
+// (15-eco §2.5 example: "退避上限"). Semantics mirror SetRetryWaitTime: the
+// two wait setters compose backoffFunc as JitterBackoff(waitTime, maxWaitTime,
+// defaultRetryJitterRatio), replacing any previously installed backoff
+// function (last setter wins). d <= 0 selects the 30s library default
+// (retry.NewConfig alignment).
+func (c *Client) SetRetryMaxWaitTime(d time.Duration) *Client {
+	c.retryMaxWaitTime = d
+	c.composeWaitTimeBackoff()
+	return c
+}
+
+// SetBackoffFunc installs a custom backoff strategy computing the wait
+// before each retry (contract C-07, 15-eco §2.3; the FixedBackoff /
+// ExponentialBackoff / JitterBackoff / DefaultBackoff constructors provide
+// the built-in strategies). Passing nil restores the built-in resolution —
+// DefaultBackoff() when the retry loop runs — and drops any parameters
+// configured via SetRetryWaitTime / SetRetryMaxWaitTime. The Retry-After
+// preference (max(retryAfter, backoff)) and the retryTimeout wait cap are
+// applied by the retry loop on top of fn (15-eco §2.3, T-159).
+func (c *Client) SetBackoffFunc(fn BackoffFunc) *Client {
+	c.backoffFunc = fn
+	return c
+}
+
+// Default-backoff composition parameters (15-eco §2.2/§2.3): the values
+// DefaultBackoff() hardcodes, exposed here so SetRetryWaitTime /
+// SetRetryMaxWaitTime can parameterize the same jitter strategy.
+const (
+	defaultRetryWaitTime    = 500 * time.Millisecond
+	defaultRetryMaxWaitTime = 30 * time.Second
+	defaultRetryJitterRatio = 3.0
+)
+
+// composeWaitTimeBackoff installs the jitter backoff built from the current
+// retryWaitTime/retryMaxWaitTime parameters (zero values select the library
+// defaults). Called by the two wait setters; construction-phase only, like
+// every setter (A5).
+func (c *Client) composeWaitTimeBackoff() {
+	wait := c.retryWaitTime
+	if wait <= 0 {
+		wait = defaultRetryWaitTime
+	}
+	maxWait := c.retryMaxWaitTime
+	if maxWait <= 0 {
+		maxWait = defaultRetryMaxWaitTime
+	}
+	c.backoffFunc = JitterBackoff(wait, maxWait, defaultRetryJitterRatio)
+}
+
+// SetReverseResponseHooks controls the dispatch order of the post-hooks
+// HK-002 OnAfterResponse and HK-011 OnAfterDecode (11-api §2.2, 10-arch
+// §8.3, hook spec §6.4.2a escape switch): true (default) runs them in
+// reverse registration order — onion symmetry with the forward pre-hooks —
+// and false switches to the forward registration order.
+func (c *Client) SetReverseResponseHooks(reverse bool) *Client {
+	c.reverseResponseHooks = reverse
+	return c
+}
+
+// SetRetryConditionExhaustive controls the HK-004 evaluation mode (11-api
+// §2.2, hook spec §6.4.2a escape switch): false (default) OR-reduces the
+// registered retry conditions with early-exit after the first true result;
+// true forces every condition to be evaluated before the OR aggregate (full
+// observability for conditions with side-effect-free reporting, at the cost
+// of the extra evaluations).
+func (c *Client) SetRetryConditionExhaustive(exhaustive bool) *Client {
+	c.retryConditionExhaustive = exhaustive
+	return c
+}
+
+// recordDeferredError stores err on the client's deferred configuration
+// error channel and emits the logr.Error line required by hook spec §6.1.3
+// (post-freeze registration: record c.err + Error log; the next Do() returns
+// it). The first recorded error wins — later misconfigurations are logged
+// but do not replace it, so the surfaced error stays stable. Cold path only
+// (registration-time misuse); never called from the request hot path.
+func (c *Client) recordDeferredError(err error) {
+	c.logger.Error(err, "resty: configuration rejected after Build")
+	if c.err == nil {
+		c.err = err
+	}
 }
 
 // R creates a new *Request bound to this client, inheriting all of its

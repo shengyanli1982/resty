@@ -14,21 +14,44 @@ func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // buildTransport resolves the RoundTripper that requests are dispatched
 // through (10-arch §4.6): the base is the underlying http.Client transport,
-// defaulting to http.DefaultTransport when none is configured.
+// defaulting to http.DefaultTransport when none is configured, wrapped by
+// the registered HK-007 transport wrappers into the onion chain
 //
-// M1 minimal subset: no transport wrappers exist yet, so the base is
-// returned as-is. M2-06 completes the onion decoration chain
-// (wrapper[0](wrapper[1](...wrapper[N](base)))) and freezes it via Build()
-// (sync.Once; the first request builds implicitly), installing the result
-// into httpClient.Transport — the engine dispatch path (httpClient.Do) stays
-// untouched, so redirect and cookie-jar semantics keep working (T-169).
-func (c *Client) buildTransport() http.RoundTripper { //nolint:unused // wired in M2-06 (transport decoration chain, T-165)
+//	wrapper[0](wrapper[1](...wrapper[N](base)))
+//
+// The first-registered wrapper ends up outermost and sees every request
+// first (T-165); the last-registered one sits directly on top of the base.
+// Build (client_transport.go) freezes the result into httpClient.Transport
+// exactly once (sync.Once; the first request builds implicitly via the
+// engine, wired in M2-08). The engine dispatch path (httpClient.Do) stays
+// untouched, so redirect and cookie-jar semantics keep working above the
+// chain (T-169/T-170).
+func (c *Client) buildTransport() http.RoundTripper {
 	base := c.httpClient.Transport
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	// M2-06: wrap base with the registered transportWrappers here, in
-	// reverse registration order (the last registered wrapper sits
-	// innermost, directly on top of base).
+	// Wrap in reverse registration order: each step puts wrapper[i] around
+	// the chain built so far, leaving wrapper[0] outermost. This runs once
+	// per client (Build, sync.Once) and is never a hot path (G-08); the
+	// resulting chain itself adds no per-request allocation beyond what the
+	// registered wrappers do.
+	for i := len(c.transportWrappers) - 1; i >= 0; i-- {
+		wrapped := c.transportWrappers[i](base)
+		if wrapped == nil {
+			// HK-007 contract (hook.go): a wrapper MUST return non-nil; a
+			// nil result is ignored — the chain keeps the RoundTripper
+			// built so far — and logged. Info level, not Error: the build
+			// continues, so this is not an unrecoverable failure returned
+			// to the user (13-obs §2.2 rule 1).
+			c.logger.Info("transport wrapper returned nil; ignored",
+				"hook_id", HookIDWrapTransport,
+				"index", i,
+				"client_name", c.name,
+			)
+			continue
+		}
+		base = wrapped
+	}
 	return base
 }

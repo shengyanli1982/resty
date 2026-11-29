@@ -1,0 +1,235 @@
+package resty
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// This file implements the retry main loop (15-eco §2.4, 10-arch §4.8, hook
+// spec §5.1.2 steps 12–13, roadmap §9.8). Division of labor with the request
+// pipeline (middleware.go, wired in M2-08):
+//
+//   - The loop (this file) owns: retry-count resolution, the per-attempt
+//     context construction (attempt value + requestTimeout layer, 11-api
+//     §8.3), HK-004 evaluation (via evaluateRetryConditions), the pre-retry
+//     drain (drainAndClose, ≤256 KiB), the backoff computation with the
+//     Retry-After preference and the retryTimeout wait cap, the cancellation
+//     guards (T-68/T-35), the HK-005 notification (notifyRetry), the
+//     GetBody-broken retry disable (hook spec §5.4.4) and the
+//     ErrRetryExhausted / ErrBodyStreamNoRetry sentinel semantics.
+//   - The attempt pipeline (runAttempt, provided by the caller) owns: the
+//     full per-attempt chain encode(HK-008) → build → HK-001 → HK-010 →
+//     RoundTrip → body buffering → HK-002 → decode(HK-009) → HK-011 plus the
+//     errorOnNon2xx decision — every attempt re-runs it completely
+//     (15-eco §2.4 invariant 1: auth refresh / signature recompute rely on
+//     this).
+//   - HK-003 (notifyError) is fired by the caller on the final failure
+//     return value (hook spec §5.4.1: cleanup precedes notification); the
+//     error this loop returns is already final and wrapped (§7.4 rule 4).
+
+// executeWithRetry runs the retry main loop around the single-attempt
+// pipeline runAttempt (internal contract of M2-07; middleware.go calls it at
+// the "retry loop wraps here" anchor, M2-08).
+//
+// ctx is the total context: the caller has already applied withTotalTimeout
+// (11-api §8.4 — the outermost layer), and the loop holds it for the whole
+// logical request so totalTimeout expiry cascades to every derived
+// per-attempt context and aborts every backoff wait (T-158).
+//
+// runAttempt is invoked exactly once per attempt with a fresh child context
+// built by the loop (attempt value + withAttemptTimeout; a canceled context
+// is never reused, 11-api §8.3, 12-perf §3.3). It must run the complete
+// per-attempt pipeline and follow the execute return contract C-01: a
+// non-nil *Response always, a non-nil error only for engine-level failures
+// (non-2xx surfaces via resp.IsError unless errorOnNon2xx is enabled, in
+// which case the status error is returned as err). It must NOT apply the
+// timeout layers itself, NOT evaluate HK-004 and NOT fire HK-005 — those
+// belong to this loop. The loop maintains r.attempt (1-based) before each
+// call.
+//
+// Per-attempt sequence (hook spec §5.1.2 steps 12–13, 15-eco §2.4):
+//
+//  1. runAttempt → (resp, err); HK-004 is evaluated afterwards under the
+//     still-live attempt context (evaluateRetryConditions with the
+//     notifyPanic closure bridging c.notifyPanic for HK-006).
+//  2. No retry decision → return (resp, err) unchanged.
+//  3. Retry budget exhausted (attempt > maxRetries) → the final error (when
+//     non-nil) is wrapped as "%w: %w" with ErrRetryExhausted so errors.Is
+//     reaches both the sentinel and the root cause (T-156, 11-api §7.4
+//     rule 1); a nil error returns as-is (contract C-01: non-2xx without
+//     errorOnNon2xx is not an error).
+//  4. Total context expired → stop retrying and return the attempt result
+//     (the cancellation error is already carried by err; the loop never
+//     invents one over a successful response).
+//  5. GetBody broken by HK-010 (Body != nil && GetBody == nil) → log
+//     logr.Error and disable retries for this request (RetryCount treated
+//     as 0, hook spec §5.4.4, 12-perf §7.2, T-70/T-146).
+//  6. Drain and close the previous response body (drainAndClose, ≤256 KiB —
+//     connection reuse, T-141/T-142; idempotent when the attempt pipeline
+//     already closed it; in streaming mode this is the only closer since
+//     the response is discarded instead of handed to the user).
+//  7. Backoff: d = backoffFunc(attempt, resp, err) (nil → DefaultBackoff);
+//     a parsable Retry-After wins with max(retryAfter, d) (15-eco §2.3).
+//  8. Wait under withRetryTimeout: select on the timer vs the capped wait
+//     context; retryTimeout expiry caps the wait at the budget and the
+//     retry proceeds (T-159), while total-context cancellation aborts
+//     immediately, skips HK-005 and returns ctx.Err() (T-68/T-35).
+//  9. HK-005: notifyRetry(ctx, r, resp, err, attempt) fires after the wait
+//     completed and before the next attempt (hook spec §4.1.1 HK-005;
+//     attempt is 1-based — 1 before the first retry, T-10/T-22).
+//
+// Zero-retry fast path (12-perf §7): a resolved retry count <= 0 with no
+// HK-004 conditions registered anywhere executes exactly one attempt with
+// no loop machinery — no closures, no timers, no drain, no notifications —
+// keeping the zero-configuration hot path allocation-free (identical ctx
+// layering to the pre-retry baseline).
+//
+// A non-replayable streaming request body short-circuits before any attempt
+// when retries are enabled: isBodyStream && maxRetries > 0 returns
+// ErrBodyStreamNoRetry alongside an empty Response (T-106/T-143, 12-perf
+// §7.1 escape hatch). Body replay across attempts relies on the pipeline's
+// one-time encoded r.bodyBytes plus the *bytes.Reader GetBody snapshot: the
+// loop never copies or re-encodes the body, so every attempt sends
+// byte-identical bytes (T-139/T-140/T-145).
+func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt func(ctx context.Context) (*Response, error)) (*Response, error) {
+	// Resolve the effective retry budget: the Request-level override wins
+	// when set; a negative count normalizes to 0 (T-72: never loop forever).
+	maxRetries := c.retryCount
+	if r.retryCount != nil {
+		maxRetries = *r.retryCount
+	}
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+
+	// Streaming bodies are non-replayable: with retries enabled the request
+	// short-circuits before anything is sent (T-106/T-143).
+	if r.isBodyStream && maxRetries > 0 {
+		return newResponse(r, nil, nil, time.Time{}, ErrBodyStreamNoRetry), ErrBodyStreamNoRetry
+	}
+
+	hasConds := len(c.retryConditions) > 0 || len(r.reqRetryConditions) > 0
+
+	// Zero-retry fast path: one attempt, no machinery (12-perf §7).
+	if maxRetries <= 0 && !hasConds {
+		r.attempt = 1
+		attemptCtx, cancelAttempt := c.newAttemptContext(ctx, r)
+		resp, err := runAttempt(attemptCtx)
+		cancelAttempt()
+		return resp, err
+	}
+
+	// General retry loop. attempt is 1-based throughout (T-22/T-162): it
+	// counts completed attempts and equals the number of the retry about to
+	// be scheduled while inside the retry branch.
+	for attempt := 1; ; attempt++ {
+		r.attempt = attempt
+		attemptCtx, cancelAttempt := c.newAttemptContext(ctx, r)
+		resp, err := runAttempt(attemptCtx)
+
+		// HK-004 (step 12), evaluated under the still-live attempt context
+		// so the conditions observe the same ctx as the pipeline hooks. The
+		// notifyPanic closure bridges the recover guard to HK-006; it is the
+		// documented single allocation risk of the evaluation and is only
+		// created when conditions exist to panic.
+		var notifyPanic func(recovered any)
+		if hasConds {
+			notifyPanic = func(recovered any) { c.notifyPanic(attemptCtx, r, recovered) }
+		}
+		shouldRetry := evaluateRetryConditions(attemptCtx, r, resp, err, notifyPanic)
+		cancelAttempt()
+
+		if !shouldRetry {
+			return resp, err
+		}
+		// Step 12 caps, left to right: budget, then total context.
+		if attempt > maxRetries {
+			// Retries exhausted while the conditions still ask for one:
+			// mark the final error (T-156). A nil error stays nil — a
+			// non-2xx response is not an engine failure (contract C-01).
+			if err != nil {
+				return resp, fmt.Errorf("%w: %w", ErrRetryExhausted, err)
+			}
+			return resp, err
+		}
+		if ctx.Err() != nil {
+			// Total context expired/canceled: stop retrying and return the
+			// attempt result as-is (step 14); a canceled attempt already
+			// carries context.Canceled/DeadlineExceeded in err (T-68).
+			return resp, err
+		}
+		// HK-010 replaced the request Body without installing GetBody: the
+		// next attempt would send an empty/misaligned body, so retries are
+		// disabled for this request (hook spec §5.4.4, T-70/T-146). The
+		// check is loop-owned; the pipeline MUST NOT duplicate it.
+		if httpReq := r.rawRequest; httpReq != nil && httpReq.Body != nil && httpReq.GetBody == nil {
+			c.logger.Error(nil, "resty: retries disabled: request Body replaced without GetBody (HK-010)")
+			return resp, err
+		}
+
+		// Step 13a: drain and close the previous response body before the
+		// next attempt (≤256 KiB, connection reuse; idempotent when the
+		// attempt cleanup already closed it).
+		if resp != nil && resp.rawResponse != nil {
+			drainAndClose(resp.rawResponse.Body)
+		}
+
+		// Step 13b: backoff, with the server's Retry-After hint winning as
+		// max(retryAfter, backoff) when parsable (15-eco §2.3, T-159).
+		backoff := c.backoffFunc
+		if backoff == nil {
+			backoff = DefaultBackoff()
+		}
+		d := backoff(attempt, resp, err)
+		if retryAfter, ok := parseRetryAfter(resp); ok && retryAfter > d {
+			d = retryAfter
+		}
+
+		// Step 13c: the wait is bounded by retryTimeout (withRetryTimeout,
+		// contract C-03) and aborts on total-context cancellation. The
+		// explicit timer is stopped on every exit so an aborted long
+		// backoff leaves nothing behind (goleak-clean, T-92).
+		waitCtx, waitCancel := withRetryTimeout(ctx, c)
+		timer := time.NewTimer(d)
+		select {
+		case <-timer.C:
+		case <-waitCtx.Done():
+		}
+		timer.Stop()
+		waitCancel()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Canceled during the wait: HK-005 MUST NOT fire; the previous
+			// body is already drained (step 13a) and the raw ctx error is
+			// returned for HK-003 (T-35/T-68, hook spec §5.1.2 step 13c).
+			return resp, ctxErr
+		}
+
+		// Steps 13d/13e: the attempt counter advances with the loop; HK-005
+		// fires after the completed wait and before the next attempt with
+		// the 1-based number of completed attempts (T-10: sequence 1,2,…).
+		c.notifyRetry(ctx, r, resp, err, attempt)
+	}
+}
+
+// newAttemptContext builds the fresh per-attempt child context (11-api
+// §8.3: every attempt derives from the value-injected total context; a
+// canceled context is never reused). It layers, in order: the attempt
+// context value (1-based r.attempt, gated by the D-21 injection switch and
+// read back via AttemptFromContext, T-162) and the requestTimeout layer
+// (withAttemptTimeout, contract C-03). The caller MUST invoke the returned
+// CancelFunc once the attempt (and its HK-004 evaluation) is done; it is
+// never nil.
+func (c *Client) newAttemptContext(ctx context.Context, r *Request) (context.Context, context.CancelFunc) {
+	if contextValuesEnabled(c) || hasAnyHook(c, r) {
+		// D-21: the attempt value shares the injection gate with
+		// injectRequestValues. contextValuesEnabled only covers client-level
+		// hooks; the hasAnyHook(c, r) arm extends the gate with the
+		// request-level registries so a request carrying exclusively
+		// request-level hooks still reads the correct AttemptFromContext
+		// value (M2-08 KF-3, T-162 prerequisite). r.attempt (set by the
+		// loop) is authoritative.
+		ctx = context.WithValue(ctx, ctxKeyAttempt, r.attempt)
+	}
+	return withAttemptTimeout(ctx, c, r)
+}

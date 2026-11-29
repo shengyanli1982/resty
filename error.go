@@ -1,6 +1,9 @@
 package resty
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Sentinel errors returned by the resty engine. Callers MUST compare them
 // with errors.Is; the engine MAY wrap them with %w, which errors.Is
@@ -49,3 +52,55 @@ var (
 	// engine in M2 (task M2-07).
 	ErrRetryExhausted = errors.New("resty: retry attempts exhausted")
 )
+
+// HookError wraps an error returned by a pipeline hook (HK-001/HK-002/HK-010
+// short-circuit) or a panic recovered from one (11-api §7.3, hook spec B.8).
+// It carries the full extension-point context — which hook, which registered
+// instance, at which level — so callers can locate the failing hook without
+// parsing messages:
+//
+//	var hookErr *resty.HookError
+//	if errors.As(err, &hookErr) && hookErr.Panicked {
+//		// hook hookErr.HookID (e.g. "HK-001") instance hookErr.Index panicked
+//	}
+//
+// Unwrap returns Err, so errors.Is keeps reaching the original error through
+// the chain (e.g. a sentinel a hook returned directly). Event-style hooks
+// (HK-003/HK-005/HK-006/HK-011) never produce a HookError: their panics are
+// recovered, reported to HK-006 and swallowed (hook spec §4.3.3).
+type HookError struct {
+	// HookID is the hook point identifier, one of the HookIDXxx constants
+	// from hook.go ("HK-001" … "HK-011").
+	HookID string
+	// HookName is the human-readable hook name, e.g. "OnBeforeRequest".
+	HookName string
+	// Index is the logical global index of the failing hook across the
+	// segmented iteration (clientLen + requestIdx), identical to the index
+	// it would have in a merged Client+Request slice (T-60).
+	Index int
+	// Level is the registration level of the failing hook: "client" or
+	// "request" ("plugin:<name>" is reserved for the plugin system).
+	Level string
+	// Panicked is true when the error was produced by recovering a panic
+	// inside the hook; false when the hook returned Err directly.
+	Panicked bool
+	// Err is the original error returned by the hook; when Panicked it is
+	// fmt.Errorf("panic: %v", recovered) wrapping the raw recover() value
+	// (hook spec B.8).
+	Err error
+}
+
+// Error implements the error interface, rendering the hook name, ID and
+// global index (hook spec B.8), e.g.
+// `resty: panic in OnBeforeRequest[HK-001:2]: panic: boom` or
+// `resty: OnAfterResponse[HK-002:0]: resty: sentinel`.
+func (e *HookError) Error() string {
+	if e.Panicked {
+		return fmt.Sprintf("resty: panic in %s[%s:%d]: %v", e.HookName, e.HookID, e.Index, e.Err)
+	}
+	return fmt.Sprintf("resty: %s[%s:%d]: %v", e.HookName, e.HookID, e.Index, e.Err)
+}
+
+// Unwrap returns the underlying error, preserving the errors.Is/errors.As
+// chain (hook spec B.8: Unwrap MUST return the original error).
+func (e *HookError) Unwrap() error { return e.Err }

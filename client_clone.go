@@ -37,6 +37,31 @@ func (c *Client) Clone() *Client {
 		retryTimeout:   c.retryTimeout,
 		retryCount:     c.retryCount,
 
+		// Retry behavior (M2-01): the backoff function value, the default
+		// backoff parameters behind SetRetryWaitTime/SetRetryMaxWaitTime
+		// (M2-08 — a later wait-setter call on the clone must recompose
+		// from the parent's parameters, not from zeros) and the
+		// escape-hatch flag copy by assignment; the HK-004 condition slice
+		// is cloned like every registry slice below (T-94).
+		backoffFunc:              c.backoffFunc,
+		retryWaitTime:            c.retryWaitTime,
+		retryMaxWaitTime:         c.retryMaxWaitTime,
+		retryConditionExhaustive: c.retryConditionExhaustive,
+		retryConditions:          slices.Clone(c.retryConditions),
+
+		// Hook registries and transport wrappers (M2-01). slices.Clone
+		// keeps a nil slice nil (lazy-init invariant, G-08) and otherwise
+		// copies into a fresh backing array, so hook registration on
+		// either client never appends into the other's array (T-94).
+		onBeforeRequest:   slices.Clone(c.onBeforeRequest),
+		onRequestBuilt:    slices.Clone(c.onRequestBuilt),
+		onAfterResponse:   slices.Clone(c.onAfterResponse),
+		onError:           slices.Clone(c.onError),
+		onRetry:           slices.Clone(c.onRetry),
+		onPanic:           slices.Clone(c.onPanic),
+		onAfterDecode:     slices.Clone(c.onAfterDecode),
+		transportWrappers: slices.Clone(c.transportWrappers),
+
 		reverseResponseHooks: c.reverseResponseHooks,
 		errorOnNon2xx:        c.errorOnNon2xx,
 		requestBodyLimit:     c.requestBodyLimit,

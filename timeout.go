@@ -7,7 +7,7 @@ import "context"
 //
 //	totalTimeout   — bounds the whole logical request (all attempts + backoff)
 //	requestTimeout — bounds a single attempt
-//	retryTimeout   — caps a single backoff wait (caller wired in M2-07)
+//	retryTimeout   — caps a single backoff wait (wired: retry.go executeWithRetry)
 //
 // Shared rule: a duration <= 0 disables its layer — the original context is
 // passed through and no timer is created, keeping the zero-configuration hot
@@ -43,8 +43,9 @@ func withTotalTimeout(ctx context.Context, c *Client) (context.Context, context.
 //
 // The full per-attempt semantics ("every attempt builds a fresh child
 // context from the value-injected parent; a canceled context is never
-// reused", 11-api §8.3, 12-perf §3.3) take effect when the retry loop
-// (M2-07) calls this function once per attempt.
+// reused", 11-api §8.3, 12-perf §3.3) are realized by the retry loop:
+// (Client).newAttemptContext (retry.go) calls this function exactly once
+// per attempt on a freshly derived child context.
 func withAttemptTimeout(ctx context.Context, c *Client, r *Request) (context.Context, context.CancelFunc) {
 	d := r.requestTimeout
 	if d <= 0 {
@@ -60,10 +61,14 @@ func withAttemptTimeout(ctx context.Context, c *Client, r *Request) (context.Con
 // (contract C-03, 11-api §8.4: prevents unbounded exponential growth).
 // retryTimeout <= 0 means no cap (passthrough, no timer).
 //
-// M1 delivers the constructor per contract C-03; its only caller is the
-// retry engine (retry.go, M2-07), which wraps the backoff sleep so that
-// context cancellation also aborts the wait immediately (T-68/T-159).
-func withRetryTimeout(ctx context.Context, c *Client) (context.Context, context.CancelFunc) { //nolint:unused // wired in M2-07 (retry.go backoff wait cap, T-159)
+// Its only caller is the retry loop (retry.go executeWithRetry, step 13c of
+// hook spec §5.1.2): the backoff wait selects on this context's Done
+// alongside the backoff timer, so retryTimeout expiry shortens the wait to
+// the cap and the retry proceeds (T-159), while cancellation of the parent
+// (total) context aborts the wait immediately and stops the retry loop
+// without firing HK-005 (T-68/T-35). The caller MUST invoke the returned
+// CancelFunc after each wait; it is never nil.
+func withRetryTimeout(ctx context.Context, c *Client) (context.Context, context.CancelFunc) {
 	if c.retryTimeout <= 0 {
 		return ctx, noopCancel
 	}

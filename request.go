@@ -54,12 +54,27 @@ type Request struct {
 	result any // decode target for a successful (2xx) response
 	error_ any // decode target for a non-2xx response
 
+	// Request-level hook slices (10-arch §4.2, M2-01): they extend the
+	// client-level registries for this request only. The engine never copies
+	// client slices into the request; it iterates the two segments (client
+	// level and request level) in one pass, honoring registration order for
+	// pre-hooks and the reverse order for post-hooks (hook spec §6.3.2).
+	// All slices stay nil until the first registration (M2-05
+	// request_hook.go); declaration only here, lazy init on registration.
+	reqOnBeforeRequest []RequestHook        // HK-001 (request_hook.go OnBeforeRequest)
+	reqOnRequestBuilt  []RawRequestHook     // HK-010 (request_hook.go OnRequestBuilt)
+	reqOnAfterResponse []ResponseHook       // HK-002 (request_hook.go OnAfterResponse)
+	reqOnError         []ErrorHook          // HK-003 (request_hook.go OnError)
+	reqRetryConditions []RetryConditionFunc // HK-004 (request_hook.go AddRetryCondition)
+	reqOnRetry         []RetryHook          // HK-005 (request_hook.go OnRetry)
+	reqOnAfterDecode   []AfterDecodeHook    // HK-011 (request_hook.go OnAfterDecode)
+
 	// Debug controls. Pre-seeded in M1 per guardrail G-07; consumed when
 	// request_debug.go lands (00-dev-plan M3-02).
 	debug      bool //nolint:unused // enable per-request debug logging; wired in M3-02 (request_debug.go SetDebug)
 	curlOutput bool //nolint:unused // print the equivalent curl command; wired in M3-02 (request_debug.go EnableCurlOutput)
 
-	retryCount *int //nolint:unused // nil = inherit the Client-level retry count; wired in M2-07 (retry.go ErrBodyStreamNoRetry short-circuit)
+	retryCount *int // nil = inherit the Client-level retry count; resolved in retry.go (executeWithRetry)
 
 	// Internal engine state.
 	attempt    int           // current attempt number (1-based)
@@ -194,6 +209,17 @@ func (r *Request) SetContext(ctx context.Context) *Request {
 // (11-api §3.4).
 func (r *Request) SetTimeout(d time.Duration) *Request {
 	r.requestTimeout = d
+	return r
+}
+
+// SetRetryCount overrides the Client-level retry count for this request only
+// (11-api §3.5): n is the number of retries after the first attempt, so
+// SetRetryCount(3) issues at most 4 requests. A negative count is normalized
+// to 0 by the retry loop (T-72: never loop forever). The count is the retry
+// budget — retries still only run when an HK-004 condition asks for one
+// (retry.go executeWithRetry resolves the override).
+func (r *Request) SetRetryCount(n int) *Request {
+	r.retryCount = &n
 	return r
 }
 
