@@ -6,22 +6,26 @@ package resty
 //	FuzzJSONDecode         -> jsonDecoder.Decode (built-in JSON decode path)
 //	FuzzContentTypeRouting -> lookupDecoder (Content-Type registry routing)
 //	FuzzHeaderMerge        -> mergeHeaders (client defaults -> request header)
+//	FuzzRetryCondition     -> evaluateRetryConditions + parseRetryAfter
+//	                         (HK-004 evaluation and Retry-After parsing)
 //
 // M1 scope is seed-corpus only: `go test -run Fuzz` exercises the f.Add
 // seeds as ordinary tests, and `go test ./...` keeps them permanently
 // regression-guarded. Long-running campaigns (`-fuzz=FuzzXxx -fuzztime=60s`)
 // are a nightly CI concern (14-testing §6 Stage 4) and are NOT executed here.
-//
-// M2-14: FuzzRetryCondition lands here
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fuzzURLJoinRef is the naive reference implementation of the buildURL join
@@ -269,6 +273,121 @@ func FuzzHeaderMerge(f *testing.F) {
 		}
 		if !reflect.DeepEqual(src, srcBefore) {
 			t.Fatalf("dst writes aliased into src: before=%v after=%v", srcBefore, src)
+		}
+	})
+}
+
+// FuzzRetryCondition feeds random Response status codes + error combinations
+// through the HK-004 retry-decision path (14-testing §2.4: "随机 Response
+// 状态码 + error 组合 → MUST NOT panic；返回 bool") and random Retry-After
+// header values through its parser (F12, RFC 9110 §10.2.3 — the two legal
+// formats delay-seconds and HTTP-date, every other input a silent fallback).
+//
+// Invariants:
+//   - MUST NOT panic (a panic fails the fuzz run anyway; the seeds exercise
+//     nil-ish, negative, oversized and malformed inputs).
+//   - evaluateRetryConditions returns a bool that is EXACTLY the OR of the
+//     registered predicates — the engine MUST NOT invent a retry decision of
+//     its own (hook spec §4.1.1 HK-004 is the only retry signal path) — and
+//     it does so deterministically.
+//   - parseRetryAfter never returns a negative duration; its ok flag is
+//     deterministic; a parsable delay-seconds value yields exactly
+//     N*time.Duration(time.Second) with saturation instead of overflow; an
+//     HTTP-date clamps into [0, time.Until(date)+slack]; anything unparsable
+//     silently falls back to (0, false).
+func FuzzRetryCondition(f *testing.F) {
+	f.Add(200, "", false)
+	f.Add(500, "", false)
+	f.Add(503, "120", true)
+	f.Add(429, "Wed, 21 Oct 2026 07:28:00 GMT", false)
+	f.Add(301, "Wed, 21 Oct 2015 07:28:00 GMT", false) // past HTTP-date → clamp to 0
+	f.Add(500, "-5", true)                             // negative seconds → fallback path
+	f.Add(200, "garbage", false)
+	f.Add(0, "", true)
+	f.Add(-1, "0", false)
+	f.Add(599, "99999999999999999999", true) // delay-seconds overflow → saturate
+	f.Add(1000, "1.5", false)                // non-integer seconds → not delay-seconds
+
+	f.Fuzz(func(t *testing.T, statusCode int, retryAfter string, hasErr bool) {
+		c := New()
+		// One status-based predicate: the decision must mirror it exactly.
+		c.AddRetryCondition(func(_ context.Context, _ *Request, resp *Response, _ error) bool {
+			return resp != nil && resp.StatusCode() >= 500
+		})
+		r := c.R()
+
+		header := http.Header{}
+		if retryAfter != "" {
+			header.Set("Retry-After", retryAfter)
+		}
+		raw := &http.Response{StatusCode: statusCode, Header: header}
+		resp := newResponse(r, raw, nil, time.Time{}, nil)
+
+		var err error
+		if hasErr {
+			err = errors.New("fuzz-retry-condition")
+		}
+
+		// HK-004 evaluation: bool result == OR of the user predicates,
+		// deterministic across calls (engine adds no hidden decision).
+		want := statusCode >= 500
+		got := evaluateRetryConditions(context.Background(), r, resp, err, nil)
+		if got != want {
+			t.Fatalf("retry decision %v != predicate OR %v (status=%d hasErr=%v)",
+				got, want, statusCode, hasErr)
+		}
+		if again := evaluateRetryConditions(context.Background(), r, resp, err, nil); again != got {
+			t.Fatalf("non-deterministic retry decision for status=%d: %v vs %v", statusCode, got, again)
+		}
+
+		// Retry-After parsing (F12): never negative, deterministic ok flag.
+		d, ok := parseRetryAfter(resp)
+		if d < 0 {
+			t.Fatalf("negative duration %v for Retry-After %q", d, retryAfter)
+		}
+		d2, ok2 := parseRetryAfter(resp)
+		if ok != ok2 {
+			t.Fatalf("non-deterministic ok flag for Retry-After %q: %v vs %v", retryAfter, ok, ok2)
+		}
+
+		if secs, perr := strconv.ParseInt(retryAfter, 10, 64); perr == nil && secs >= 0 {
+			// Format 1 — delay-seconds (RFC 9110 §10.2.3): exact oracle,
+			// saturating at max Duration instead of wrapping negative.
+			if !ok {
+				t.Fatalf("delay-seconds %q MUST parse", retryAfter)
+			}
+			const maxSecs = int64(math.MaxInt64 / int64(time.Second))
+			wantD := time.Duration(secs) * time.Second
+			if secs > maxSecs {
+				wantD = time.Duration(math.MaxInt64)
+			}
+			if d != wantD {
+				t.Fatalf("delay-seconds %q → %v, want %v", retryAfter, d, wantD)
+			}
+			if d != d2 {
+				t.Fatalf("non-deterministic duration for delay-seconds %q: %v vs %v", retryAfter, d, d2)
+			}
+		} else if when, perr := http.ParseTime(retryAfter); perr == nil {
+			// Format 2 — HTTP-date: duration until the instant, clamped to
+			// 0 when it already passed. Time-relative, so bound instead of
+			// comparing exactly.
+			if !ok {
+				t.Fatalf("HTTP-date %q MUST parse", retryAfter)
+			}
+			if until := time.Until(when); until <= 0 {
+				if d > time.Second {
+					t.Fatalf("past HTTP-date %q MUST clamp to ~0, got %v", retryAfter, d)
+				}
+			} else if d > until+time.Second {
+				t.Fatalf("future HTTP-date %q: d=%v exceeds time.Until=%v", retryAfter, d, until)
+			}
+		} else {
+			// Everything else (missing, empty, negative, malformed) fails
+			// silently so the caller falls back to the configured backoff.
+			if ok || d != 0 {
+				t.Fatalf("unparsable Retry-After %q MUST fall back to (0,false), got (%v,%v)",
+					retryAfter, d, ok)
+			}
 		}
 	})
 }

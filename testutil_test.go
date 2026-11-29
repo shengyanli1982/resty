@@ -8,10 +8,11 @@ package resty
 // M4-04, C-12).
 //
 // hookRecorder (14-testing §4.4) depends on the M2 Hook engine types and
-// is intentionally not implemented in M1; see the anchor at the bottom.
+// landed with M2-09 at the anchor at the bottom of this file.
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +32,7 @@ func newTestServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 
 // newTestTLSServer creates a TLS test server wrapping handler.
 // The server is closed automatically via t.Cleanup.
-func newTestTLSServer(t *testing.T, handler http.HandlerFunc) *httptest.Server { //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84; TLS cert fault T-81)
+func newTestTLSServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
@@ -56,12 +57,12 @@ func echoHandler(t *testing.T) http.HandlerFunc {
 // faultFunc programs a single call of a faultServer. Returning handled=true
 // means the fault has fully produced the response; returning false falls
 // through to the default 200 OK.
-type faultFunc func(w http.ResponseWriter, r *http.Request) (handled bool) //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84)
+type faultFunc func(w http.ResponseWriter, r *http.Request) (handled bool)
 
 // faultServer is a test server with programmable per-call fault injection
 // (14-testing §4.2): call n is served by faults[n] when present; any later
 // call returns 200 OK.
-type faultServer struct { //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84)
+type faultServer struct {
 	*httptest.Server
 	mu      sync.Mutex
 	faults  []faultFunc
@@ -70,7 +71,7 @@ type faultServer struct { //nolint:unused // consumed by M2 fault-injection test
 
 // newFaultServer creates a fault-injection test server that applies the
 // given faults in call order. The server is closed via t.Cleanup.
-func newFaultServer(t *testing.T, faults ...faultFunc) *faultServer { //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84)
+func newFaultServer(t *testing.T, faults ...faultFunc) *faultServer {
 	fs := &faultServer{faults: faults}
 	fs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fs.mu.Lock()
@@ -109,8 +110,45 @@ func newTestClient(t *testing.T, srv *httptest.Server) *Client {
 	return New().SetBaseURL(srv.URL)
 }
 
-// hookRecorder (14-testing §4.4) records hook invocation order and
-// arguments. It depends on the M2 Hook engine types, so it is not
-// implemented in M1 to avoid referencing symbols that do not exist yet.
-//
-// M2-09: hookRecorder lands here
+// hookRecorder records hook invocation order and arguments (14-testing
+// §4.4; hook spec §9.1.1 "Hook 记录器": an internal recorder reused by the
+// contract tests). A hook closure calls record when it fires; order renders
+// the deterministic "HookID/Level/Index" call sequence used by the ordering
+// assertions (T-01~T-03, T-59~T-67). The zero value is ready to use. The
+// mutex makes concurrent-request scenarios race-free (T-26 family) even
+// though the engine dispatches the hooks of one request serially on the
+// caller's goroutine (hook spec §5.1.1).
+type hookRecorder struct {
+	mu    sync.Mutex
+	calls []hookCall
+}
+
+// hookCall is one recorded hook invocation (14-testing §4.4). Attempt carries
+// the HK-005 attempt argument; the frozen §4.4 record signature has no
+// attempt parameter, so tests needing it append hookCall values directly
+// under the recorder mutex (T-10).
+type hookCall struct {
+	HookID  string
+	Level   string // "client" | "request"
+	Index   int
+	Attempt int
+}
+
+// record appends one hook invocation to the call log (14-testing §4.4).
+func (hr *hookRecorder) record(hookID, level string, index int) {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	hr.calls = append(hr.calls, hookCall{HookID: hookID, Level: level, Index: index})
+}
+
+// order renders the recorded calls as "HookID/Level/Index" strings in
+// invocation order (14-testing §4.4).
+func (hr *hookRecorder) order() []string {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	result := make([]string, len(hr.calls))
+	for i, c := range hr.calls {
+		result[i] = fmt.Sprintf("%s/%s/%d", c.HookID, c.Level, c.Index)
+	}
+	return result
+}

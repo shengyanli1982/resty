@@ -12,16 +12,23 @@ package resty
 // parallel same-package test waves never collide (C-12).
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -179,7 +186,596 @@ func TestMiddleware_OrchestrationOrder(t *testing.T) {
 	require.Equal(t, "application/json", rec.gotCT)
 }
 
-// M2-14: hook order invariant assertions land here
+// === M2-14: hook order invariant assertions (R3 per-milestone regression
+// first test, roadmap Key Finding 2) ===
+
+// TestMiddleware_HookOrderInvariant replays the complete orchestration chain
+// through hookRecorder and pins the roadmap §9.13 design invariant:
+//
+//	encode(HK-008) → HK-001 → HK-010 → RoundTrip → HK-002 →
+//	decode(HK-009) → HK-011 → HK-004 → [HK-005]
+//
+// Coverage: the client+request two-level segmented iteration (hook spec
+// §5.3.1: forward hooks run client-segment first, post hooks HK-002/HK-011
+// run reversed by default), the SetReverseResponseHooks escape switch in both
+// states (§6.3.1/§6.4.2a) and the retry leg ending in HK-005 (§4.1.1). The
+// RoundTrip stage is observed through a synthetic base transport, so the
+// sequence assertions are network-free and deterministic. HK-004 uses the
+// default OR early-exit (hook spec §6.4.2a): on a retry-triggering 5xx the
+// client-level true skips the request-level predicate (T-08 semantics).
+func TestMiddleware_HookOrderInvariant(t *testing.T) {
+	// setupChain wires every observable stage at the CLIENT level into hr:
+	// the codec stages via recording JSON encoder/decoder (HK-008/HK-009),
+	// the hook points HK-001/002/004/005/010/011, and the RoundTrip via a
+	// synthetic transport serving statuses[i] on call i (200 afterwards).
+	setupChain := func(t *testing.T, hr *hookRecorder, reverse bool, retry bool, statuses ...int) (*Client, *atomic.Int32) {
+		t.Helper()
+		c := New()
+		var trips atomic.Int32
+
+		c.SetEncoder("application/json", EncoderFunc(func(w io.Writer, _ any) error {
+			hr.record(HookIDRequestEncoder, "codec", 0)
+			_, err := w.Write([]byte(`{"req":true}`))
+			return err
+		}))
+		c.SetDecoder("application/json", DecoderFunc(func(io.Reader, any) error {
+			hr.record(HookIDResponseDecoder, "codec", 0)
+			return nil
+		}))
+		c.OnBeforeRequest(func(context.Context, *Request) error {
+			hr.record(HookIDOnBeforeRequest, "client", 0)
+			return nil
+		})
+		c.OnRequestBuilt(func(context.Context, *http.Request) error {
+			hr.record(HookIDOnRequestBuilt, "client", 0)
+			return nil
+		})
+		c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			i := int(trips.Add(1)) - 1
+			hr.record("RoundTrip", "engine", 0)
+			status := http.StatusOK
+			if i < len(statuses) {
+				status = statuses[i]
+			}
+			payload := `{"ok":true}`
+			if status >= 500 {
+				payload = `{"err":"boom"}`
+			}
+			return midStubResponse(req, status, "application/json",
+				io.NopCloser(strings.NewReader(payload)), int64(len(payload))), nil
+		})
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "client", 0)
+			return nil
+		})
+		c.OnAfterDecode(func(context.Context, *Request, *Response, any, error) {
+			hr.record(HookIDOnAfterDecode, "client", 0)
+		})
+		c.AddRetryCondition(func(_ context.Context, _ *Request, resp *Response, _ error) bool {
+			hr.record(HookIDRetryCondition, "client", 0)
+			return resp != nil && resp.StatusCode() >= 500
+		})
+		c.OnRetry(func(_ context.Context, _ *Request, _ *Response, _ error, attempt int) {
+			// The frozen 14-testing §4.4 record signature has no attempt
+			// parameter: append directly under the recorder mutex (T-10
+			// pattern; serial same-goroutine dispatch, hook spec §5.1.1).
+			hr.mu.Lock()
+			hr.calls = append(hr.calls, hookCall{HookID: HookIDOnRetry, Level: "client", Index: 0, Attempt: attempt})
+			hr.mu.Unlock()
+		})
+
+		if !reverse {
+			c.SetReverseResponseHooks(false)
+		}
+		if retry {
+			c.SetRetryCount(1).SetBackoffFunc(FixedBackoff(time.Millisecond))
+		}
+		return c, &trips
+	}
+
+	// wireRequestLevel adds the REQUEST-level segment for the two-level
+	// segmented-iteration assertion (hook spec §5.3.1).
+	wireRequestLevel := func(hr *hookRecorder, c *Client) *Request {
+		r := c.R()
+		r.OnBeforeRequest(func(context.Context, *Request) error {
+			hr.record(HookIDOnBeforeRequest, "request", 0)
+			return nil
+		})
+		r.OnRequestBuilt(func(context.Context, *http.Request) error {
+			hr.record(HookIDOnRequestBuilt, "request", 0)
+			return nil
+		})
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "request", 0)
+			return nil
+		})
+		r.OnAfterDecode(func(context.Context, *Request, *Response, any, error) {
+			hr.record(HookIDOnAfterDecode, "request", 0)
+		})
+		r.AddRetryCondition(func(context.Context, *Request, *Response, error) bool {
+			hr.record(HookIDRetryCondition, "request", 0)
+			return false
+		})
+		return r
+	}
+
+	t.Run("full chain default reverse", func(t *testing.T) {
+		var hr hookRecorder
+		c, trips := setupChain(t, &hr, true, false)
+		r := wireRequestLevel(&hr, c)
+
+		var target map[string]any
+		resp, err := r.
+			SetBody(map[string]any{"a": 1}). // pending body → HK-008 fires
+			SetResult(&target).              // bound target → HK-009 fires
+			Execute(http.MethodPost, "/order-invariant")
+		require.NoError(t, err)
+		require.True(t, resp.IsSuccess())
+		require.Equal(t, int32(1), trips.Load())
+
+		require.Equal(t, []string{
+			"HK-008/codec/0", // encode
+			"HK-001/client/0", "HK-001/request/0",
+			"HK-010/client/0", "HK-010/request/0",
+			"RoundTrip/engine/0",
+			"HK-002/request/0", "HK-002/client/0", // reversed: request segment exits first
+			"HK-009/codec/0",                      // decode
+			"HK-011/request/0", "HK-011/client/0", // reversed like HK-002
+			"HK-004/client/0", "HK-004/request/0", // false,false → no retry → no HK-005
+		}, hr.order(), "the full chain MUST follow roadmap §9.13 (post-hooks reversed by default)")
+	})
+
+	t.Run("full chain SetReverseResponseHooks(false)", func(t *testing.T) {
+		var hr hookRecorder
+		c, trips := setupChain(t, &hr, false, false)
+		r := wireRequestLevel(&hr, c)
+
+		var target map[string]any
+		resp, err := r.
+			SetBody(map[string]any{"a": 1}).
+			SetResult(&target).
+			Execute(http.MethodPost, "/order-invariant-forward")
+		require.NoError(t, err)
+		require.True(t, resp.IsSuccess())
+		require.Equal(t, int32(1), trips.Load())
+
+		require.Equal(t, []string{
+			"HK-008/codec/0",
+			"HK-001/client/0", "HK-001/request/0",
+			"HK-010/client/0", "HK-010/request/0",
+			"RoundTrip/engine/0",
+			"HK-002/client/0", "HK-002/request/0", // escape switch: forward order
+			"HK-009/codec/0",
+			"HK-011/client/0", "HK-011/request/0", // escape switch: forward order
+			"HK-004/client/0", "HK-004/request/0",
+		}, hr.order(), "SetReverseResponseHooks(false) flips HK-002/HK-011 to forward order (§6.4.2a)")
+	})
+
+	t.Run("retry chain with HK-005", func(t *testing.T) {
+		var hr hookRecorder
+		c, trips := setupChain(t, &hr, true, true, http.StatusInternalServerError)
+		r := wireRequestLevel(&hr, c)
+
+		var target map[string]any
+		var errTarget map[string]any
+		resp, err := r.
+			SetBody(map[string]any{"a": 1}).
+			SetResult(&target).
+			SetError(&errTarget). // 500 round decodes into the error slot (T-42)
+			Execute(http.MethodPost, "/order-invariant-retry")
+		require.NoError(t, err, "attempt 1 → 500 (retried), attempt 2 → 200")
+		require.True(t, resp.IsSuccess())
+		require.Equal(t, int32(2), trips.Load(), "exactly two attempts")
+
+		require.Equal(t, []string{
+			// Attempt 1: full chain, 500 → HK-004 true → OR early-exit
+			// skips the request-level predicate (T-08) → HK-005 fires.
+			"HK-008/codec/0",
+			"HK-001/client/0", "HK-001/request/0",
+			"HK-010/client/0", "HK-010/request/0",
+			"RoundTrip/engine/0",
+			"HK-002/request/0", "HK-002/client/0",
+			"HK-009/codec/0",
+			"HK-011/request/0", "HK-011/client/0",
+			"HK-004/client/0",
+			"HK-005/client/0",
+			// Attempt 2: NO HK-008 — the encoded bodyBytes are replayed via
+			// GetBody without re-encoding or re-allocating (T-145). 200 →
+			// HK-004 false on both levels → done, no further HK-005.
+			"HK-001/client/0", "HK-001/request/0",
+			"HK-010/client/0", "HK-010/request/0",
+			"RoundTrip/engine/0",
+			"HK-002/request/0", "HK-002/client/0",
+			"HK-009/codec/0",
+			"HK-011/request/0", "HK-011/client/0",
+			"HK-004/client/0", "HK-004/request/0",
+		}, hr.order(), "every attempt re-runs the full chain (15-eco §2.4 invariant 1); [HK-005] fires between attempts")
+
+		// HK-005 attempt semantics: 1-based count of completed attempts
+		// (hook spec §4.1.1, T-10: the single retry carries attempt=1).
+		hr.mu.Lock()
+		defer hr.mu.Unlock()
+		var retryAttempts []int
+		for _, call := range hr.calls {
+			if call.HookID == HookIDOnRetry {
+				retryAttempts = append(retryAttempts, call.Attempt)
+			}
+		}
+		require.Equal(t, []int{1}, retryAttempts, "HK-005 fires once per retry with the 1-based attempt")
+	})
+}
+
+// === M2-14: Transport / network exception group (T-79~T-84) ===
+//
+// Fault injection follows 14-testing §4.2 (fully local, MUST NOT touch the
+// external network): unresolvable .invalid domain (RFC 2606), unroutable
+// RFC 5737 TEST-NET IP, accept-then-silent / accept-then-RST raw
+// net.Listeners, httptest.NewTLSServer with an untrusted root, a proxy
+// pointing at a black hole and an HTTP/2 handler abort. Connection counting
+// degrades to net.Conn / dial counting on Windows (14-testing Key Finding 5).
+
+// TestNetwork_DNSFailure is T-79 (hook spec §9.1.2 category 4, §4.3.3,
+// §5.4): an unresolvable domain surfaces as *net.DNSError, HK-003 fires
+// exactly once with a nil resp (T-27 shape), HK-004 receives the retry
+// decision, and no connection is ever created — the dial-level net.Conn
+// count stays at zero, so nothing can leak.
+func TestNetwork_DNSFailure(t *testing.T) {
+	var dialAttempts atomic.Int32
+	var connsCreated atomic.Int32
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialAttempts.Add(1)
+			var d net.Dialer
+			conn, err := d.DialContext(ctx, network, addr)
+			if err == nil {
+				connsCreated.Add(1) // net.Conn counting (14-testing Key Finding 5)
+			}
+			return conn, err
+		},
+	}
+	c := New()
+	c.SetTransport(tr)
+	t.Cleanup(tr.CloseIdleConnections)
+
+	onErrCalls := 0
+	var onErrResp *Response
+	var onErrErr error
+	c.OnError(func(_ context.Context, _ *Request, resp *Response, err error) {
+		onErrCalls++
+		onErrResp = resp
+		onErrErr = err
+	})
+	condCalls := 0
+	var condResp *Response
+	var condErr error
+	c.AddRetryCondition(func(_ context.Context, _ *Request, resp *Response, err error) bool {
+		condCalls++
+		condResp = resp
+		condErr = err
+		return false
+	})
+
+	_, err := c.R().Get("http://this-domain-does-not-exist-xxxxx.invalid/")
+	require.Error(t, err)
+
+	var dnsErr *net.DNSError
+	require.True(t, errors.As(err, &dnsErr), "a resolution failure MUST surface as *net.DNSError (T-79)")
+
+	require.Equal(t, 1, onErrCalls, "HK-003 MUST fire exactly once (§4.3.3)")
+	require.Nil(t, onErrResp, "no HTTP response was ever received: HK-003 resp is nil (T-27, §4.3.2)")
+	require.Error(t, onErrErr)
+
+	require.Equal(t, 1, condCalls, "the retry decision MUST be handed to HK-004 (T-79)")
+	require.Error(t, condErr, "HK-004 observes the transport error as its decision material")
+	require.True(t, condResp != nil || condErr != nil,
+		"T-34: resp and err MUST have at least one non-nil when HK-004 is called (§4.3.2)")
+
+	require.Equal(t, int32(1), dialAttempts.Load(), "resolution was attempted once")
+	require.Equal(t, int32(0), connsCreated.Load(), "MUST NOT leak connections: none was ever created")
+}
+
+// TestNetwork_ConnectTimeoutVsReadTimeout_Distinguishable is T-80 (hook spec
+// §9.1.2 category 4, §5.4.6; faults per 14-testing §4.2): a connect timeout
+// (unroutable RFC 5737 TEST-NET IP) and a read timeout (accept-then-silent
+// listener) MUST both be identifiable as timeouts via net.Error with
+// Timeout()==true, the ctx deadline MUST take effect (errors.Is reaches
+// context.DeadlineExceeded) and neither may hang indefinitely. The two
+// failure classes are distinguishable by where they strike: the connect
+// timeout never establishes a connection, the read timeout establishes one
+// and then starves.
+func TestNetwork_ConnectTimeoutVsReadTimeout_Distinguishable(t *testing.T) {
+	const timeoutBudget = 150 * time.Millisecond
+
+	t.Run("connect timeout via unroutable IP", func(t *testing.T) {
+		var connsCreated atomic.Int32
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				conn, err := d.DialContext(ctx, network, addr)
+				if err == nil {
+					connsCreated.Add(1)
+				}
+				return conn, err
+			},
+		}
+		c := New()
+		c.SetTransport(tr)
+		c.SetTimeout(timeoutBudget) // per-attempt requestTimeout (11-api §8.4)
+		t.Cleanup(tr.CloseIdleConnections)
+
+		start := time.Now()
+		_, err := c.R().Get("http://192.0.2.1:12345/") // RFC 5737 TEST-NET-1 (14-testing §4.2)
+		elapsed := time.Since(start)
+
+		require.Error(t, err)
+		var netErr net.Error
+		require.True(t, errors.As(err, &netErr), "the connect timeout MUST surface as net.Error (T-80)")
+		require.True(t, netErr.Timeout(), "net.Error.Timeout() MUST identify the failure as a timeout")
+		require.ErrorIs(t, err, context.DeadlineExceeded, "the ctx deadline MUST take effect (§5.4.6)")
+		require.Less(t, elapsed, 5*time.Second, "MUST NOT hang indefinitely")
+		require.Equal(t, int32(0), connsCreated.Load(),
+			"a connect-phase timeout never establishes a connection — the distinguishing fact vs the read timeout")
+	})
+
+	t.Run("read timeout via silent listener", func(t *testing.T) {
+		ln, listenErr := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, listenErr)
+		var mu sync.Mutex
+		var held []net.Conn
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return // listener closed by cleanup
+				}
+				// Accept but never respond (14-testing §4.2 read timeout).
+				mu.Lock()
+				held = append(held, conn)
+				mu.Unlock()
+			}
+		}()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			<-acceptDone
+			mu.Lock()
+			for _, conn := range held {
+				_ = conn.Close()
+			}
+			mu.Unlock()
+		})
+
+		var connsCreated atomic.Int32
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				conn, err := d.DialContext(ctx, network, addr)
+				if err == nil {
+					connsCreated.Add(1)
+				}
+				return conn, err
+			},
+		}
+		c := New()
+		c.SetTransport(tr)
+		c.SetTimeout(timeoutBudget)
+		t.Cleanup(tr.CloseIdleConnections)
+
+		start := time.Now()
+		_, err := c.R().Get("http://" + ln.Addr().String() + "/")
+		elapsed := time.Since(start)
+
+		require.Error(t, err)
+		var netErr net.Error
+		require.True(t, errors.As(err, &netErr), "the read timeout MUST surface as net.Error (T-80)")
+		require.True(t, netErr.Timeout(), "net.Error.Timeout() MUST identify the failure as a timeout")
+		require.ErrorIs(t, err, context.DeadlineExceeded, "the ctx deadline MUST take effect (§5.4.6)")
+		require.Less(t, elapsed, 5*time.Second, "MUST NOT hang indefinitely")
+		require.Equal(t, int32(1), connsCreated.Load(),
+			"a read-phase timeout establishes the connection first — the distinguishing fact vs the connect timeout")
+		mu.Lock()
+		accepted := len(held)
+		mu.Unlock()
+		require.Equal(t, 1, accepted, "the server side saw the established connection starve")
+	})
+}
+
+// TestNetwork_TLSCertVerifyFailure is T-81 (hook spec §9.1.2 category 4,
+// §7.1, §6.5; fault per 14-testing §4.2): against an httptest.NewTLSServer
+// self-signed certificate that the client does not trust, the engine MUST
+// return a certificate verification error and MUST NOT silently degrade to
+// plaintext — the handler is never reached. The InsecureSkipVerify escape is
+// a declared risk (§7.1), not a default.
+func TestNetwork_TLSCertVerifyFailure(t *testing.T) {
+	var hits atomic.Int32
+	srv := newTestTLSServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	c := New().SetBaseURL(srv.URL) // trusts the system roots only — NOT the test CA
+
+	resp, err := c.R().Get("/")
+	require.Error(t, err, "an untrusted self-signed certificate MUST fail verification (T-81)")
+
+	var certErr *tls.CertificateVerificationError
+	require.True(t, errors.As(err, &certErr),
+		"the failure MUST be a certificate verification error — never a silent plaintext fallback")
+	require.Equal(t, int32(0), hits.Load(), "the handler MUST NOT be reached: no silent downgrade")
+	require.NotNil(t, resp, "engine-level failures still return a Response (C-01)")
+	require.Equal(t, 0, resp.StatusCode())
+	require.Nil(t, resp.RawResponse())
+}
+
+// TestNetwork_ConnectionReset_ECONNRESET is T-82 (hook spec §9.1.2 category
+// 4, §5.4.6, §4.3.3; fault per 14-testing §4.2: accept then immediate RST
+// via SetLinger(0)+Close): the engine MUST return the error and fire HK-003
+// (resp nil — nothing was received), the retry decision MUST be handed to
+// HK-004, and the reset connection MUST NOT return to the pool — the
+// follow-up request provably requires a fresh accept.
+func TestNetwork_ConnectionReset_ECONNRESET(t *testing.T) {
+	ln, listenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, listenErr)
+	var accepts atomic.Int32
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if accepts.Add(1) == 1 {
+				// First connection: RST instead of a graceful FIN
+				// (14-testing §4.2 connection reset).
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.SetLinger(0)
+				}
+				_ = conn.Close()
+				continue
+			}
+			// Later connections: serve one minimal valid response.
+			br := bufio.NewReader(conn)
+			for {
+				line, rerr := br.ReadString('\n')
+				if rerr != nil || line == "\r\n" || line == "\n" {
+					break
+				}
+			}
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
+			_ = conn.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-acceptDone
+	})
+
+	tr := &http.Transport{}
+	c := New()
+	c.SetTransport(tr)
+	t.Cleanup(tr.CloseIdleConnections)
+
+	onErrCalls := 0
+	var onErrResp *Response
+	c.OnError(func(_ context.Context, _ *Request, resp *Response, _ error) {
+		onErrCalls++
+		onErrResp = resp
+	})
+	condCalls := 0
+	var condResp *Response
+	var condErr error
+	c.AddRetryCondition(func(_ context.Context, _ *Request, resp *Response, err error) bool {
+		condCalls++
+		condResp = resp
+		condErr = err
+		return false
+	})
+
+	base := "http://" + ln.Addr().String() + "/"
+	_, err := c.R().Get(base)
+	require.Error(t, err, "the RST MUST surface as an error (T-82)")
+	require.Equal(t, 1, onErrCalls, "HK-003 MUST fire (§4.3.3)")
+	require.Nil(t, onErrResp, "nothing was received: HK-003 resp is nil (§4.3.2, T-27 shape)")
+	require.Equal(t, 1, condCalls, "the retry decision MUST be handed to HK-004 (T-82)")
+	require.Error(t, condErr, "HK-004 observes the reset error as its decision material")
+	require.True(t, condResp != nil || condErr != nil,
+		"T-34: resp and err MUST have at least one non-nil when HK-004 is called (§4.3.2)")
+
+	// The follow-up succeeds only via a brand-new accept: the reset
+	// connection was discarded, never returned to the pool.
+	resp2, err2 := c.R().Get(base)
+	require.NoError(t, err2)
+	require.Equal(t, http.StatusOK, resp2.StatusCode())
+	require.Equal(t, "ok", resp2.String())
+	require.Equal(t, int32(2), accepts.Load(),
+		"the reset connection MUST NOT return to the pool: a fresh connection was required (T-82)")
+}
+
+// TestNetwork_ProxyUnreachable is T-83 (hook spec §9.1.2 category 4, §6.5,
+// §5.4.6; fault per 14-testing §4.2: Transport.Proxy → http://192.0.2.1:1/):
+// dispatching through an unreachable proxy MUST return the proxy-connection
+// error, MUST NOT hang (the attempt ctx/SetTimeout bounds it) and MUST NOT
+// bypass the proxy — the target server is never hit.
+func TestNetwork_ProxyUnreachable(t *testing.T) {
+	var hits atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	proxyURL, parseErr := url.Parse("http://192.0.2.1:1/") // RFC 5737 black hole (14-testing §4.2)
+	require.NoError(t, parseErr)
+	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+
+	c := New().SetBaseURL(srv.URL)
+	c.SetTransport(tr)
+	c.SetTimeout(300 * time.Millisecond) // the ctx/timeout bound (T-83)
+	t.Cleanup(tr.CloseIdleConnections)
+
+	start := time.Now()
+	_, err := c.R().Get("/")
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "the unreachable proxy MUST produce a connection error (T-83)")
+	require.Equal(t, int32(0), hits.Load(), "MUST NOT bypass the proxy and connect directly")
+	require.Less(t, elapsed, 5*time.Second, "MUST NOT hang: the attempt timeout bounds the proxy dial (§5.4.6)")
+}
+
+// TestNetwork_HTTP2StreamReset is T-84 (hook spec §9.1.2 category 4, §5.4.7,
+// §5.4.1): an HTTP/2 server that sent response headers and then resets the
+// stream (handler abort → RST_STREAM, 14-testing §4.2) MUST surface as an
+// error — never a panic — with the partial payload withheld, HK-003 firing
+// on the partially received response. Stdlib-only adaptation: cleartext h2c
+// requires golang.org/x/net/http2 (not a dependency of this module, and
+// adding one is out of scope), so the RST_STREAM is produced over
+// ALPN-negotiated h2 on a TLS test server — the HTTP/2 stream semantics are
+// identical. The active_requests gauge round-trip (§5.4.7) needs the
+// MetricsRecorder, which lands in M3 (13-obs §2.2, M3-05 anchor): deferred.
+func TestNetwork_HTTP2StreamReset(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "100") // promise more than will ever arrive
+		w.WriteHeader(http.StatusOK)            // headers go out first (T-84)
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler) // → the h2 server resets the stream (RST_STREAM)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr := &http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: pool},
+		ForceAttemptHTTP2: true,
+	}
+	c := New().SetBaseURL(srv.URL)
+	c.SetTransport(tr)
+	t.Cleanup(tr.CloseIdleConnections)
+
+	onErrCalls := 0
+	var onErrResp *Response
+	c.OnError(func(_ context.Context, _ *Request, resp *Response, _ error) {
+		onErrCalls++
+		onErrResp = resp
+	})
+
+	resp, err := c.R().Get("/")
+	require.Error(t, err, "a stream reset after headers MUST surface as an error (T-84)")
+	require.Contains(t, err.Error(), "stream error",
+		"the failure is a stream-level reset (RST_STREAM), not a silent truncation")
+	require.NotNil(t, resp)
+	require.Equal(t, "HTTP/2.0", resp.Proto(), "precondition: the exchange really ran over HTTP/2")
+	require.Nil(t, resp.Bytes(), "the partial payload MUST NOT be exposed as success")
+	require.Equal(t, 1, onErrCalls, "HK-003 MUST fire on the final failure")
+	require.NotNil(t, onErrResp, "the headers were received: HK-003 observes the partial response (§4.3.2)")
+	require.Equal(t, http.StatusOK, onErrResp.StatusCode())
+	// Reaching this point proves the engine did not panic (T-84).
+}
 
 // TestMiddleware_BodyClosedOnSuccess pins the single-point close guarantee on
 // the success path (12-perf §3.1): the buffered response body is closed
