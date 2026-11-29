@@ -19,16 +19,19 @@ import (
 //   - A nil hook is ignored (not appended) and reported through a V(1) log
 //     line; registration methods never panic. This defensive rule spares
 //     callers the `if h != nil` guard for conditional registration.
-//   - Construction-phase contract (A5, appendix F Q4): v1 supports
-//     registration during the construction phase only — complete every
-//     registration before the first request is issued; afterwards the
-//     registries are read-only and dispatched without synchronization
-//     (12-perf §4.3). Registering concurrently with in-flight requests is a
-//     data race. The Layer 2 exception HK-007 (WrapTransport, registered in
-//     client_transport.go) is actively rejected as a no-op once Build has
-//     frozen the transport chain (11-api §2.1, T-86); the Layer 1 methods
-//     below follow the construction-phase convention without a runtime
-//     guard, per the v1 decision of appendix F Q4.
+//   - Construction-phase contract (A5, appendix F Q4, hook spec §6.1.3
+//     implementation-suggested v1 convention): registration MUST complete
+//     before the first request / Build — a registration afterwards does not
+//     take effect. Every method below enforces this with a c.built guard and
+//     turns into a silent no-op (returning the receiver unchanged) once the
+//     client is frozen (D-27), which keeps the registries runtime read-only
+//     and dispatchable without synchronization (12-perf §4.3); registering
+//     concurrently with in-flight requests remains a data race. Unlike the
+//     Layer 2 exception HK-007 (WrapTransport, registered in
+//     client_transport.go) — whose post-freeze rejection IS recorded on the
+//     deferred c.err channel and logged via logr.Error (11-api §2.1, T-86) —
+//     an ignored Layer 1 registration does not touch c.err: the hook spec
+//     §6.1.3 exception row routes only HK-007 through that channel.
 //   - Every method returns the receiver for chaining.
 //
 // The hook point contracts themselves (trigger timing, short-circuit rules,
@@ -109,8 +112,13 @@ type Versioner interface{ Version() string }
 // the request is sent, in registration order, Client-level hooks before
 // Request-level ones (10-arch §4.4, T-01). A hook returning a non-nil error
 // short-circuits the chain and triggers HK-003 (hook spec §4.1.1 HK-001). A
-// nil h is ignored with a V(1) log line (§6.1.1).
+// nil h is ignored with a V(1) log line (§6.1.1). Registration MUST complete
+// before the first request / Build; afterwards the call is a silent no-op
+// (§6.1.3 v1 convention, D-27 — no c.err is recorded, see the file header).
 func (c *Client) OnBeforeRequest(h RequestHook) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if h == nil {
 		c.logNilHook(HookIDOnBeforeRequest)
 		return c
@@ -126,7 +134,12 @@ func (c *Client) OnBeforeRequest(h RequestHook) *Client {
 // and before RoundTrip, right after HK-001, in registration order; they see
 // only the native *http.Request (enforced layering, hook spec §4.1.1 HK-010
 // — the wire escape hatch). A nil h is ignored with a V(1) log line (§6.1.1).
+// Registration MUST complete before the first request / Build; afterwards the
+// call is a silent no-op (§6.1.3 v1 convention, D-27).
 func (c *Client) OnRequestBuilt(h RawRequestHook) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if h == nil {
 		c.logNilHook(HookIDOnRequestBuilt)
 		return c
@@ -144,8 +157,12 @@ func (c *Client) OnRequestBuilt(h RawRequestHook) *Client {
 // SetReverseResponseHooks(false), 10-arch §8.3, T-02/T-03). A hook returning
 // a non-nil error short-circuits: that error becomes the final error and
 // triggers HK-003 (hook spec §4.1.1 HK-002). A nil h is ignored with a V(1)
-// log line (§6.1.1).
+// log line (§6.1.1). Registration MUST complete before the first request /
+// Build; afterwards the call is a silent no-op (§6.1.3 v1 convention, D-27).
 func (c *Client) OnAfterResponse(h ResponseHook) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if h == nil {
 		c.logNilHook(HookIDOnAfterResponse)
 		return c
@@ -160,8 +177,13 @@ func (c *Client) OnAfterResponse(h ResponseHook) *Client {
 // HK-003 hooks run exactly once when the request finally fails, in
 // registration order (hook spec §4.1.1 HK-003). They are event-style and
 // void: they observe the failure and MUST NOT influence the final error. A
-// nil h is ignored with a V(1) log line (§6.1.1).
+// nil h is ignored with a V(1) log line (§6.1.1). Registration MUST complete
+// before the first request / Build; afterwards the call is a silent no-op
+// (§6.1.3 v1 convention, D-27).
 func (c *Client) OnError(h ErrorHook) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if h == nil {
 		c.logNilHook(HookIDOnError)
 		return c
@@ -179,7 +201,12 @@ func (c *Client) OnError(h ErrorHook) *Client {
 // SetRetryConditionExhaustive(true) forces full evaluation (hook spec
 // §6.3.1, §6.4.2a). Predicates MUST be pure decisions: no I/O, no argument
 // mutation, no sleeping. A nil f is ignored with a V(1) log line (§6.1.1).
+// Registration MUST complete before the first request / Build; afterwards the
+// call is a silent no-op (§6.1.3 v1 convention, D-27).
 func (c *Client) AddRetryCondition(f RetryConditionFunc) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if f == nil {
 		c.logNilHook(HookIDRetryCondition)
 		return c
@@ -195,8 +222,12 @@ func (c *Client) AddRetryCondition(f RetryConditionFunc) *Client {
 // completed, before the next attempt's HK-008/HK-001, in registration order;
 // the attempt argument is 1-based (hook spec §4.1.1 HK-005, appendix F Q2).
 // They are event-style and void. A nil h is ignored with a V(1) log line
-// (§6.1.1).
+// (§6.1.1). Registration MUST complete before the first request / Build;
+// afterwards the call is a silent no-op (§6.1.3 v1 convention, D-27).
 func (c *Client) OnRetry(h RetryHook) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if h == nil {
 		c.logNilHook(HookIDOnRetry)
 		return c
@@ -212,8 +243,12 @@ func (c *Client) OnRetry(h RetryHook) *Client {
 // built-in middleware, in registration order (hook spec §4.1.1 HK-006).
 // Registration is Client-level only — there is deliberately no Request-level
 // OnPanic (11-api §3.6, appendix B.6). A nil h is ignored with a V(1) log
-// line (§6.1.1).
+// line (§6.1.1). Registration MUST complete before the first request /
+// Build; afterwards the call is a silent no-op (§6.1.3 v1 convention, D-27).
 func (c *Client) OnPanic(h PanicHook) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if h == nil {
 		c.logNilHook(HookIDOnPanic)
 		return c
@@ -237,7 +272,13 @@ func (c *Client) OnPanic(h PanicHook) *Client {
 // dispatches with the decoded result and the decode error. (The older
 // ResponseHook alias for HK-011 in 11-api §2.3/§5 is superseded by B.16 and
 // appendix C.)
+//
+// Registration MUST complete before the first request / Build; afterwards
+// the call is a silent no-op (§6.1.3 v1 convention, D-27).
 func (c *Client) OnAfterDecode(h AfterDecodeHook) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if h == nil {
 		c.logNilHook(HookIDOnAfterDecode)
 		return c
@@ -269,7 +310,14 @@ func (c *Client) OnAfterDecode(h AfterDecodeHook) *Client {
 // Build and every later execution return it) and logged via logr.Error; Use
 // never panics (T-24, §6.1.4). When p implements Namer and/or Versioner,
 // the identity is included in a V(2) registration log line (§6.2).
+//
+// Registration MUST complete before the first request / Build; afterwards
+// the call is a silent no-op — the plugin is not probed and not registered
+// (§6.1.3 v1 convention, D-27).
 func (c *Client) Use(p any) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	if p == nil {
 		if c.logger.V(1).Enabled() {
 			c.logger.V(1).Info("resty: nil plugin ignored")

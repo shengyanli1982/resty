@@ -1,0 +1,438 @@
+package resty
+
+// Client-level transport configuration tests (M2-11).
+//
+// Assertion SSOT: docs/design/14-testing-strategy.md §3.2.8 T-165~T-170 and
+// §3.2.1 T-102, hook spec §9.1.1 T-15~T-17 (HK-007 contract) and §9.1.2
+// T-85/T-86/T-88 (concurrency safety class), docs/design/11-api-design.md
+// §2.1/§2.2 (pass-through setters, Build), hook spec §6.5 (CFG-002) and
+// docs/design/10-architecture.md §4.6 (decoration chain). Assertions are
+// derived from the spec documents, never reverse-engineered from the
+// implementation.
+//
+// Helpers live in transport_test.go under the shared m211 prefix (C-12:
+// wave-local helpers, unique prefix, no collision with parallel workers).
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"net/http/cookiejar"
+	"os"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestTransport_WrapTransport_ThreeLayers is T-165 (14-testing §3.2.8;
+// T-15 extension; 10-arch §4.6): with W1,W2,W3 registered on a real client,
+// an end-to-end request MUST pass W1→W2→W3→base and the response MUST
+// travel back base→W3→W2→W1 — wrapper[0] is the outermost layer.
+func TestTransport_WrapTransport_ThreeLayers(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("three-layers"))
+	})
+
+	rec := &m211OrderRecorder{}
+	c := newTestClient(t, srv)
+	// Observable base: records "base" then performs the real dispatch.
+	c.SetTransport(&m211MarkerRT{rec: rec, next: http.DefaultTransport})
+	c.WrapTransport(m211MarkingWrapper(rec, "W1"))
+	c.WrapTransport(m211MarkingWrapper(rec, "W2"))
+	c.WrapTransport(m211MarkingWrapper(rec, "W3"))
+
+	resp, err := c.R().Get("/three-layers")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode())
+	assert.Equal(t, "three-layers", resp.String())
+	assert.Equal(t,
+		[]string{"W1:req", "W2:req", "W3:req", "base", "W3:resp", "W2:resp", "W1:resp"},
+		rec.sequence(),
+		"request order MUST be W1→W2→W3→base with the response in reverse order (T-165)")
+}
+
+// TestTransport_SetHTTPClient_Preserved is T-166 (14-testing §3.2.8; 11-api
+// §2.2 F20 pass-through; hook spec §6.5.1): SetHTTPClient(custom) MUST make
+// custom the client's internal *http.Client, and subsequent requests MUST be
+// dispatched through custom.
+func TestTransport_SetHTTPClient_Preserved(t *testing.T) {
+	marker := &m211MarkerRT{body: "via-custom-client"}
+	custom := &http.Client{Transport: marker}
+
+	c := New().SetBaseURL("http://resty.invalid")
+	c.SetHTTPClient(custom)
+
+	assert.Same(t, custom, c.httpClient,
+		"the internal httpClient MUST be the injected custom client (T-166)")
+
+	resp, err := c.R().Get("/anything")
+	require.NoError(t, err)
+	assert.Equal(t, "via-custom-client", resp.String())
+	assert.Equal(t, 1, marker.callCount(),
+		"subsequent requests MUST be dispatched through the injected client (T-166)")
+	last := marker.lastRequest()
+	require.NotNil(t, last)
+	assert.Equal(t, "http://resty.invalid/anything", last.URL.String(),
+		"the injected client MUST receive the fully resolved request")
+}
+
+// TestTransport_SetTransport_Direct is T-167 (14-testing §3.2.8; 11-api §2.2
+// F20; hook spec §6.5.1): SetTransport(rt) MUST replace the underlying
+// Transport the requests are dispatched through.
+func TestTransport_SetTransport_Direct(t *testing.T) {
+	marker := &m211MarkerRT{body: "direct-transport"}
+
+	c := New().SetBaseURL("http://resty.invalid")
+	c.SetTransport(marker)
+
+	rt, ok := c.httpClient.Transport.(*m211MarkerRT)
+	require.True(t, ok, "SetTransport MUST install rt as the underlying Transport (T-167)")
+	assert.Same(t, marker, rt)
+
+	resp, err := c.R().Get("/direct")
+	require.NoError(t, err)
+	assert.Equal(t, "direct-transport", resp.String())
+	assert.Equal(t, 1, marker.callCount(),
+		"the request MUST be dispatched through the replaced transport (T-167)")
+}
+
+// TestTransport_SetTLSClientConfig is T-168 (14-testing §3.2.8; 11-api §2.2
+// F20 "透传，不改注入对象其他字段"; hook spec §6.5.1): SetTLSClientConfig(cfg)
+// MUST place cfg on the underlying *http.Transport, and HTTPS requests MUST
+// use it — the handshake below only succeeds when cfg (trusting the test
+// server's certificate) is actually applied.
+func TestTransport_SetTLSClientConfig(t *testing.T) {
+	srv := newTestTLSServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("tls-ok"))
+	})
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	cfg := &tls.Config{RootCAs: pool} //nolint:gosec // test-only trust anchor for the local httptest TLS server
+
+	c := New().SetBaseURL(srv.URL)
+	c.SetTLSClientConfig(cfg)
+	t.Cleanup(func() {
+		// Release the private connection pool created for cfg (goleak).
+		if tr, ok := c.httpClient.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	})
+
+	tr, ok := c.httpClient.Transport.(*http.Transport)
+	require.True(t, ok, "the TLS config MUST land on an *http.Transport (T-168)")
+	assert.Same(t, cfg, tr.TLSClientConfig,
+		"cfg MUST be passed through to the transport's TLSClientConfig (11-api §2.2)")
+
+	resp, err := c.R().Get("/secure")
+	require.NoError(t, err,
+		"the HTTPS request MUST succeed because cfg trusts the server certificate (T-168)")
+	assert.Equal(t, http.StatusOK, resp.StatusCode())
+	assert.Equal(t, "tls-ok", resp.String())
+}
+
+// TestTransport_SetCheckRedirect is T-169 (14-testing §3.2.8; 11-api §2.2
+// F20; hook spec §6.5.1): SetCheckRedirect(fn) MUST install fn as the
+// redirect policy, and a 302 redirect MUST invoke fn.
+func TestTransport_SetCheckRedirect(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("landed"))
+	})
+
+	var redirects atomic.Int32
+	c := newTestClient(t, srv)
+	c.SetCheckRedirect(func(_ *http.Request, via []*http.Request) error {
+		redirects.Add(1)
+		assert.LessOrEqual(t, len(via), 1, "single 302 hop: the via chain stays short")
+		return nil // default follow behavior
+	})
+	require.NotNil(t, c.httpClient.CheckRedirect,
+		"SetCheckRedirect MUST install the policy on the underlying http.Client (11-api §2.2)")
+
+	resp, err := c.R().Get("/redirect")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode(), "the 302 MUST be followed to /target")
+	assert.Equal(t, "landed", resp.String())
+	assert.Equal(t, int32(1), redirects.Load(),
+		"fn MUST be called for the 302 redirect (T-169)")
+}
+
+// TestTransport_SetCookieJar is T-170 (14-testing §3.2.8; 11-api §2.2 F20;
+// hook spec §6.5.1): SetCookieJar(jar) MUST install jar on the underlying
+// http.Client, and requests MUST use the jar to manage cookies across calls.
+func TestTransport_SetCookieJar(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/set-cookie":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "abc123", Path: "/"})
+			_, _ = w.Write([]byte("set"))
+		case "/read-cookie":
+			ck, err := r.Cookie("sid")
+			if err != nil {
+				_, _ = w.Write([]byte("missing"))
+				return
+			}
+			_, _ = w.Write([]byte(ck.Value))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	jar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+
+	c := newTestClient(t, srv)
+	c.SetCookieJar(jar)
+	assert.Same(t, jar, c.httpClient.Jar,
+		"SetCookieJar MUST install jar on the underlying http.Client (11-api §2.2)")
+
+	respSet, err := c.R().Get("/set-cookie")
+	require.NoError(t, err)
+	assert.Equal(t, "set", respSet.String())
+
+	respRead, err := c.R().Get("/read-cookie")
+	require.NoError(t, err)
+	assert.Equal(t, "abc123", respRead.String(),
+		"the jar MUST manage cookies across requests (T-170)")
+}
+
+// TestClient_Build_Idempotent is T-102 (14-testing §3.2.1; 11-api §2.1):
+// calling Build() twice in a row MUST NOT panic and the second call MUST be
+// a no-op — the decoration chain is computed and installed exactly once.
+// (client_test.go deliberately left this slot open for the M2 Build API.)
+func TestClient_Build_Idempotent(t *testing.T) {
+	var chainBuilds atomic.Int32
+	c := New()
+	c.WrapTransport(func(rt http.RoundTripper) http.RoundTripper {
+		// Counts how many times the chain is actually constructed: a no-op
+		// Build MUST NOT re-run the wrapper composition (sync.Once).
+		chainBuilds.Add(1)
+		return rt
+	})
+
+	require.NoError(t, c.Build())
+	assert.Equal(t, int32(1), chainBuilds.Load(), "the first Build MUST construct the chain once")
+	first := c.httpClient.Transport
+
+	require.NotPanics(t, func() {
+		require.NoError(t, c.Build(), "the second Build MUST be a no-op returning nil (T-102)")
+	})
+	assert.Equal(t, int32(1), chainBuilds.Load(),
+		"the second Build MUST NOT rebuild the chain (no-op, T-102)")
+	assert.Same(t, first, c.httpClient.Transport,
+		"the installed transport MUST NOT be replaced by a later Build")
+
+	require.NoError(t, c.Build()) // third call for good measure
+	assert.Equal(t, int32(1), chainBuilds.Load())
+}
+
+// TestConcurrency_SharedClientManyGoroutines is T-85 (hook spec §9.1.2
+// classification 5; 14-testing §2.5: ≥100-goroutine stress is mandatory):
+// 500 goroutines share one Client whose Client-level HK-001 hook reads and
+// writes per-request state on every request → go test -race MUST stay clean
+// and each request's result MUST be isolated with no cross-talk.
+//
+// This exercises the implicit-Build path required by the M2-11 task card:
+// the client is never Build()'d explicitly, so the 500 concurrent first
+// requests race on the buildOnce freeze (11-api §2.1: "或由引擎在首次请求时
+// 隐式调用"; sync.Once MUST install the chain exactly once).
+//
+// Note: the hook spec scenario mentions per-request UserData (§4.2.4); the
+// M2 tree has no UserData field (10-arch §4.2 / 11-api §3.1 do not define
+// one), so per-request headers serve as the state carrier read/written by
+// the Client-level HK-001 and HK-010 hooks — the isolation property under
+// test is identical.
+func TestConcurrency_SharedClientManyGoroutines(t *testing.T) {
+	const goroutines = 500
+
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		// Echo both the hook-written stamp and the raw per-request header so
+		// any cross-talk between the 500 in-flight requests becomes visible.
+		_, _ = w.Write([]byte(r.Header.Get("X-M211-Stamp") + "|" + r.Header.Get("X-M211-Worker")))
+	})
+
+	// Own transport clone: the 500-connection pool belongs to this test and
+	// is released deterministically for the goleak guard (task card: 自建
+	// Transport + CloseIdleConnections).
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(tr.CloseIdleConnections)
+
+	c := New().SetBaseURL(srv.URL)
+	c.SetTransport(tr)
+	c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+		// Client-level HK-001 reading and writing per-request state: the
+		// value MUST belong to this request only (hook spec §5.2: hooks run
+		// on the calling goroutine; different *Request instances MUST be
+		// safe concurrently).
+		id := req.header.Get("X-M211-Worker")
+		req.SetHeader("X-M211-Stamp", "worker-"+id)
+		return nil
+	})
+	c.OnRequestBuilt(func(_ context.Context, httpReq *http.Request) error {
+		// Client-level HK-010 performing the same per-request read/write on
+		// the wire form (hook spec §5.1.2 step 9), which makes the isolation
+		// observable server-side independently of where the engine places
+		// the header merge relative to HK-001 (step 8; see the escalation
+		// about the current build-before-HK-001 ordering).
+		id := httpReq.Header.Get("X-M211-Worker")
+		httpReq.Header.Set("X-M211-Stamp", "worker-"+id)
+		return nil
+	})
+
+	type m211Outcome struct {
+		body   string
+		status int
+		err    error
+	}
+	outcomes := make([]m211Outcome, goroutines)
+
+	// No explicit Build(): the concurrent first requests trigger the
+	// implicit freeze (T-85 "未显式 Build 直接并发请求" path).
+	//
+	// In-flight semaphore (Windows environment hardening): releasing all
+	// 500 requests at once opens ~500 simultaneous dials, which overflows
+	// the httptest listener backlog on Windows ("connectex: No connection
+	// could be made because the target machine actively refused it") — an
+	// environment flake, not a library defect. Capping the concurrently
+	// in-flight requests keeps all 500 goroutines alive and sharing the one
+	// Client — the implicit-Build race, the HK-001/HK-010 per-request state
+	// isolation and the pooled-connection concurrency are all still
+	// exercised — while the dial rate stays within the listener backlog.
+	// Every assertion below is unchanged.
+	const maxInFlight = 64
+	sem := make(chan struct{}, maxInFlight)
+	var wg sync.WaitGroup
+	for i := range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			id := strconv.Itoa(i)
+			resp, err := c.R().SetHeader("X-M211-Worker", id).Get("/concurrent")
+			if err != nil {
+				outcomes[i] = m211Outcome{err: err}
+				return
+			}
+			outcomes[i] = m211Outcome{body: resp.String(), status: resp.StatusCode()}
+		}()
+	}
+	wg.Wait()
+
+	for i, o := range outcomes {
+		require.NoError(t, o.err, "goroutine %d: shared-client request MUST succeed", i)
+		assert.Equal(t, http.StatusOK, o.status, "goroutine %d", i)
+		assert.Equal(t, "worker-"+strconv.Itoa(i)+"|"+strconv.Itoa(i), o.body,
+			"goroutine %d: result MUST be isolated, MUST NOT cross-talk (T-85)", i)
+	}
+	assert.True(t, c.built,
+		"the concurrent first requests MUST have frozen the chain via the implicit Build")
+}
+
+// TestConcurrency_DynamicHookRegistrationWhileInflight is the T-86 negative
+// assertion required by 00-dev-plan M2-06/M2-11 (hook spec §6.1.3 HK-007
+// post-freeze exception; §6.5.2 "Transport 固化" row): once the chain is
+// frozen — here implicitly by a real first request — a WrapTransport
+// registration MUST NOT take effect; it MUST be recorded on the deferred
+// error channel (c.err) plus a logr.Error line, and every later execution
+// MUST return that sticky recorded error until a new Client is derived via
+// Clone (§6.4.4: the freeze cannot be rolled back).
+//
+// Scope notes (escalated, not asserted here):
+//   - The hook spec's original T-86 scenario (Layer-1 registration racing
+//     in-flight requests via copy-on-write) is not exercisable in v1:
+//     appendix F Q4 (CLOSED) defers COW — v1 is construction-phase
+//     registration only (A5), and concurrent registration with in-flight
+//     requests is a documented user-contract data race. Running it under
+//     -race would flag the test itself, not the library.
+//   - Whether Layer-1 hooks (e.g. OnBeforeRequest) registered after Build
+//     are "无效 + c.err" (roadmap §9 #19, task card) or take effect on new
+//     requests (hook spec §6.1.3 COW row) is an unresolved spec conflict
+//     (vs appendix F Q4's no-runtime-guard convention); it is reported to
+//     the Orchestrator and deliberately not asserted in either direction.
+func TestConcurrency_DynamicHookRegistrationWhileInflight(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	var hits atomic.Int64
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	sink := &m211LogSink{}
+	c := newTestClient(t, srv)
+	c.logger = logr.New(sink)
+
+	// A successful first request freezes the chain implicitly.
+	resp, err := c.R().Get("/inflight")
+	require.NoError(t, err)
+	require.Equal(t, "ok", resp.String())
+	require.Equal(t, int64(1), hits.Load())
+
+	var lateWraps atomic.Int32
+	c.WrapTransport(func(rt http.RoundTripper) http.RoundTripper {
+		lateWraps.Add(1)
+		return rt
+	})
+
+	recorded := c.err
+	require.Error(t, recorded,
+		"the post-freeze registration MUST be recorded on c.err (T-86 negative)")
+	assert.GreaterOrEqual(t, sink.countErrors(), 1,
+		"the rejection MUST be logged via logr.Error (hook spec §6.1.3)")
+
+	// Every later execution returns the recorded sticky error; the server is
+	// never reached again and the rejected wrapper never joins the chain.
+	_, err2 := c.R().Get("/after-freeze")
+	assert.ErrorIs(t, err2, recorded, "the next Do MUST return the recorded error (T-17/T-86)")
+	_, err3 := c.R().Get("/sticky")
+	assert.ErrorIs(t, err3, recorded, "the deferred error MUST be sticky (§6.4.4)")
+	assert.ErrorIs(t, c.Build(), recorded, "Build MUST keep reporting the sticky error")
+	assert.Equal(t, int64(1), hits.Load(),
+		"no request MUST reach the server after the rejection was recorded")
+	assert.Equal(t, int32(0), lateWraps.Load(),
+		"the rejected wrapper MUST NOT take effect (T-86 negative)")
+}
+
+// TestConcurrency_SharedRequestBuilder_DocumentedProhibition is T-88 (hook
+// spec §9.1.2 classification 5; §4.2.4; §5.2 table row "同一 *Request 并发 |
+// MUST NOT"): sharing one *Request builder across goroutines is prohibited.
+// The spec accepts either engine detection (Send returns an error) or a
+// documented prohibition ("在文档标注为未定义行为"). v1 ships the documented
+// branch — the engine performs no detection and no synchronization for a
+// shared *Request (appendix F Q4 construction-phase contract; client.go R()
+// GoDoc) — so this test verifies the GoDoc prohibition is actually in place.
+//
+// Concurrent Send() on one shared *Request is deliberately NOT executed:
+// the builder mutates its own state per execution by design, so that
+// scenario is a user-contract data race in documented undefined-behavior
+// territory; triggering it would fail the mandatory -race run (14-testing
+// §2.5) without asserting any library guarantee. The race-safe combination
+// of the §5.2 table — many goroutines, distinct *Request instances on a
+// shared Client — is stressed by TestConcurrency_SharedClientManyGoroutines
+// (T-85). This records the v1 actual-behavior baseline required by T-88.
+func TestConcurrency_SharedRequestBuilder_DocumentedProhibition(t *testing.T) {
+	// go test runs with the working directory set to the package directory,
+	// so the GoDoc sources are read where the package ships them.
+	clientSrc, err := os.ReadFile("client.go")
+	require.NoError(t, err)
+	assert.Contains(t, string(clientSrc), "MUST NOT be used concurrently",
+		"the R() GoDoc MUST document the *Request sharing prohibition (T-88 documented branch)")
+
+	execSrc, err := os.ReadFile("request_execute.go")
+	require.NoError(t, err)
+	assert.Contains(t, string(execSrc), "single-use",
+		"the Execute GoDoc MUST document the single-use contract (T-88 documented branch)")
+}

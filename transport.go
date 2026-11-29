@@ -1,6 +1,9 @@
 package resty
 
-import "net/http"
+import (
+	"fmt"
+	"net/http"
+)
 
 // roundTripperFunc adapts an ordinary function to the http.RoundTripper
 // interface, mirroring net/http.HandlerFunc. The transport decoration chain
@@ -40,11 +43,16 @@ func (c *Client) buildTransport() http.RoundTripper {
 		wrapped := c.transportWrappers[i](base)
 		if wrapped == nil {
 			// HK-007 contract (hook.go): a wrapper MUST return non-nil; a
-			// nil result is ignored — the chain keeps the RoundTripper
-			// built so far — and logged. Info level, not Error: the build
-			// continues, so this is not an unrecoverable failure returned
-			// to the user (13-obs §2.2 rule 1).
-			c.logger.Info("transport wrapper returned nil; ignored",
+			// nil result is a contract violation — the engine ignores the
+			// wrapper (the chain keeps the RoundTripper built so far) and
+			// MUST record the event via logr.Error() (hook spec §4.1.1
+			// HK-007 "nil 处理", §4.3.3, T-16; Orchestrator ruling D-28a —
+			// the hook spec prevails over the 13-obs §2.2 rule-1 reading).
+			// The build itself continues, so the error is not returned to
+			// the user; the fmt construction runs once per Build (cold).
+			c.logger.Error(
+				fmt.Errorf("resty: transport wrapper %d returned nil; ignored (HK-007 MUST return non-nil)", i),
+				"transport wrapper returned nil; ignored",
 				"hook_id", HookIDWrapTransport,
 				"index", i,
 				"client_name", c.name,

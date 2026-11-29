@@ -40,6 +40,34 @@ func (resp *Response) Body() io.Reader {
 	return bytes.NewReader(resp.body)
 }
 
+// SetBodyOverride replaces the buffered response body with b (hook spec
+// §3.2.2): the sanctioned body-mutation escape hatch for HK-002
+// OnAfterResponse hooks — e.g. decrypting or decompressing the payload the
+// engine buffered. The HK-009 decode stage that runs after the hooks
+// consumes the overridden bytes (MUST per §4.1.1 HK-002), and
+// String/Bytes/Body observe them as well. Calling it on a nil *Response is
+// a no-op (A2). Outside HK-002 callers SHOULD NOT use it: the Response is
+// otherwise read-only (A4) and a late override desynchronizes it from the
+// already-completed decode stage.
+func (resp *Response) SetBodyOverride(b []byte) {
+	if resp == nil {
+		return
+	}
+	resp.body = b
+}
+
+// Truncated reports whether the buffered body was cut short by the client's
+// SetResponseBodyLimit (hook spec §5.3 "超限截断并置 resp.Truncated() ==
+// true", T-101). It returns false when no limit is configured, when the
+// body fit within the limit, in streaming mode (nothing is buffered) and on
+// a nil Response (A2).
+func (resp *Response) Truncated() bool {
+	if resp == nil {
+		return false
+	}
+	return resp.truncated
+}
+
 // RawBody returns the raw *http.Response.Body (11-api §4.2). Its lifecycle
 // depends on the mode:
 //

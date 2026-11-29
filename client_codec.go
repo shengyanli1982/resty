@@ -13,12 +13,18 @@ package resty
 // key can never be hit.
 //
 // Registration belongs to the construction phase and the registry is
-// read-only at runtime (A5): call SetEncoder before issuing the first
-// request; registering concurrently with in-flight requests is a data race.
-// Per A7 the setter performs no validation; an unparsable or unregistered
-// request Content-Type short-circuits at lookup time with a *CodecError
-// (C3), never with a silent fallback.
+// read-only at runtime (A5): registration MUST complete before the first
+// request / Build — afterwards this setter is a silent no-op (hook spec
+// §6.1.3 v1 convention, D-27; no c.err is recorded, the §6.1.3 exception
+// row routes only HK-007 through that channel). Registering concurrently
+// with in-flight requests is a data race. Per A7 the setter performs no
+// validation; an unparsable or unregistered request Content-Type
+// short-circuits at lookup time with a *CodecError (C3), never with a
+// silent fallback.
 func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	c.encoders[contentType] = enc
 	return c
 }
@@ -35,10 +41,16 @@ func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
 // (T-122/T-123).
 //
 // Registration belongs to the construction phase and the registry is
-// read-only at runtime (A5). Per A7 the setter performs no validation; a
-// response whose Content-Type misses the registry short-circuits with a
-// *CodecError (C4) — decoding is never silently skipped.
+// read-only at runtime (A5): registration MUST complete before the first
+// request / Build — afterwards this setter is a silent no-op (hook spec
+// §6.1.3 v1 convention, D-27; no c.err is recorded). Per A7 the setter
+// performs no validation; a response whose Content-Type misses the registry
+// short-circuits with a *CodecError (C4) — a registry miss is never
+// silently skipped.
 func (c *Client) SetDecoder(contentType string, dec Decoder) *Client {
+	if c.built {
+		return c // frozen: post-Build registration does not take effect
+	}
 	c.decoders[contentType] = dec
 	return c
 }

@@ -5,11 +5,15 @@ import (
 	"time"
 )
 
-// Response wraps an HTTP response and is immutable after construction (A4,
-// 11-api §1): all access goes through getters and the only post-construction
-// state change is closing the Body. The engine (middleware.go, task M1-09)
-// constructs Response values via newResponse; hooks and users receive a
-// read-only view so that one hook can never observe mutations by another.
+// Response wraps an HTTP response and is read-only for its users (A4,
+// 11-api §1): all access goes through getters. The sanctioned exceptions
+// are engine-owned and hook-scoped: the engine closes the Body, stamps the
+// buffering/decoding reports (truncated, decodeSkipped) while the attempt
+// runs, and HK-002 OnAfterResponse hooks may replace the buffered body via
+// SetBodyOverride before decoding (hook spec §3.2.2). The engine
+// (middleware.go, task M1-09) constructs Response values via newResponse;
+// hooks and users otherwise receive a read-only view so that one hook can
+// never observe mutations by another.
 //
 // Every getter is nil-safe (A2, T-147): a nil *Response or a Response built
 // without an underlying *http.Response (engine-level failure) returns the
@@ -20,14 +24,35 @@ type Response struct {
 	rawResponse *http.Response // underlying response (Body closed in buffered mode)
 	body        []byte         // buffered response bytes (nil in streaming mode)
 	receivedAt  time.Time      // moment the response headers were received
+	// truncated reports that the buffered body was cut to the client's
+	// response body limit (hook spec §5.3, T-101; read via Truncated()).
+	truncated bool
+	// decodeSkipped reports that the HK-009 decode stage was skipped — no
+	// target bound, empty buffered body or streaming mode (hook spec §4.1.1
+	// HK-009, §6.3.5; read via DecodeSkipped()). HK-011 never fires when it
+	// is set. Both flags are engine-written during the attempt, before the
+	// Response reaches hooks or users.
+	decodeSkipped bool
+	// decoded reports that the HK-009 decode stage completed successfully
+	// (hook spec §4.2.3, 11-api §4.3; M2-16-BUG-1/D-32). Until it is set,
+	// Result()/Error() read nil even though the request may already carry
+	// SetResult/SetError-bound targets: HK-002 fires strictly before the
+	// decode stage and MUST observe nil slots ("此时 Result()/Error() 仍为
+	// nil", 11-api §4.6 HK-002). The engine sets it right after a successful
+	// decode, before HK-011 fires — HK-011 observes the filled slots
+	// ("此时 resp.Result()/Error() 已填充", 11-api §4.6 HK-011). A failed
+	// decode leaves it unset (the engine also resets the slot, so partial
+	// data is never exposed — T-75), and a skipped decode (decodeSkipped)
+	// never sets it.
+	decoded bool
 	// M3-01: traceInfo TraceInfo value snapshot is added here together with
 	// the TraceInfo type and the TraceInfo() getter (10-arch §4.3, 11-api §4.4).
 	err error // engine-level error (not an HTTP status error)
 }
 
-// newResponse builds an immutable *Response. It is unexported and reserved
-// for the engine (middleware.go, task M1-09): users never construct a
-// Response directly.
+// newResponse builds a *Response. It is unexported and reserved for the
+// engine (middleware.go, task M1-09): users never construct a Response
+// directly, and the value is read-only for them (A4, see the type GoDoc).
 //
 // Contract per 10-arch §4.3/§7:
 //   - req is the originating *Request (reverse reference, may be nil only in
@@ -153,11 +178,15 @@ func (resp *Response) ReceivedAt() time.Time {
 // Result returns the decoded value of the object injected via
 // (*Request).SetResult: the actual dynamic type is the pointer the user
 // passed to SetResult, filled in place by the response decoder (11-api §4.3).
-// It returns nil when SetResult was never called, when the request ran in
-// streaming mode (no decoding), or when decoding failed (the engine resets
-// the slot). Result is nil-safe (A2).
+// The slot is exposed lazily (M2-16-BUG-1/D-32): Result reads nil until the
+// HK-009 decode stage completed successfully, so HK-002 hooks — which fire
+// strictly before decoding — always observe nil (hook spec §4.2.3, 11-api
+// §4.6). It also returns nil when SetResult was never called, when the
+// request ran in streaming mode (no decoding), when decoding was skipped
+// (empty body), or when decoding failed (the engine resets the slot —
+// partial data is never exposed, T-75). Result is nil-safe (A2).
 func (resp *Response) Result() any {
-	if resp == nil || resp.request == nil {
+	if resp == nil || resp.request == nil || !resp.decoded {
 		return nil
 	}
 	return resp.request.result
@@ -165,12 +194,31 @@ func (resp *Response) Result() any {
 
 // Error returns the decoded value of the object injected via
 // (*Request).SetError, filled in place by the decoder for non-2xx responses
-// (11-api §4.3). It returns nil when SetError was never called, when the
-// response is not an error, when the request ran in streaming mode, or when
-// decoding failed. Error is nil-safe (A2).
+// (11-api §4.3). The slot is exposed lazily (M2-16-BUG-1/D-32): Error reads
+// nil until the HK-009 decode stage completed successfully, so HK-002 hooks
+// — which fire strictly before decoding — always observe nil (hook spec
+// §4.2.3, 11-api §4.6). It also returns nil when SetError was never called,
+// when the response is not an error, when the request ran in streaming mode,
+// when decoding was skipped (empty body), or when decoding failed. Error is
+// nil-safe (A2).
 func (resp *Response) Error() any {
-	if resp == nil || resp.request == nil {
+	if resp == nil || resp.request == nil || !resp.decoded {
 		return nil
 	}
 	return resp.request.error_
+}
+
+// DecodeSkipped reports whether the engine skipped the HK-009 decode stage
+// for this response: no decode target was bound (neither SetResult nor
+// SetError applies), the buffered body was empty, or the request ran in
+// streaming mode (hook spec §4.1.1 HK-009 "未绑定目标"/"空 Body", §5.1.2
+// step 14b, §6.3.5). HK-011 OnAfterDecode never fires on a skipped decode
+// (§4.1.1 HK-011). The getter form (instead of the spec's field notation
+// resp.DecodeSkipped) keeps the A4 read-only style, per Orchestrator ruling
+// D-26. DecodeSkipped is nil-safe (A2).
+func (resp *Response) DecodeSkipped() bool {
+	if resp == nil {
+		return false
+	}
+	return resp.decodeSkipped
 }
