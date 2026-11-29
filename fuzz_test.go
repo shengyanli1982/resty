@@ -43,13 +43,63 @@ func fuzzURLJoinRef(baseURL, path string) string {
 	}
 }
 
+// fuzzURLBaseInContract reports whether baseURL satisfies the buildURL caller
+// contract (D-35): empty, or a valid http(s) URL with a non-empty host.
+// Degenerate forms — "//", other scheme-relative shapes, non-http(s) schemes,
+// relative references — are out of contract: buildURL joins verbatim with no
+// validation (04-conv F03, 12-perf zero-defense hot path), so their joined
+// output may legitimately be unparsable.
+func fuzzURLBaseInContract(baseURL string) bool {
+	if baseURL == "" {
+		return true
+	}
+	u, err := url.Parse(baseURL)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// fuzzURLPathPreEncoded reports whether path is already percent-encoded per
+// the buildURL caller contract (D-35): it contains only RFC 3986
+// unreserved/reserved characters and well-formed "%" escapes. Spaces, control
+// bytes, raw non-ASCII and stray '%' require pre-encoding by the caller
+// (buildURL performs none), so such inputs are filtered out of the
+// parsability invariant instead of being asserted against it.
+func fuzzURLPathPreEncoded(path string) bool {
+	const urlChars = "-._~:/?#[]@!$&'()*+,;=%" // unreserved marks + gen/sub-delims + '%'
+	const hexChars = "0123456789abcdefABCDEF"
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.IndexByte(urlChars, c) >= 0:
+		default:
+			return false // space, control byte, raw non-ASCII: needs pre-encoding
+		}
+		if c == '%' && (i+2 >= len(path) ||
+			strings.IndexByte(hexChars, path[i+1]) < 0 ||
+			strings.IndexByte(hexChars, path[i+2]) < 0) {
+			return false // malformed escape: not a pre-encoded path
+		}
+	}
+	return true
+}
+
 // FuzzURLBuild asserts buildURL never panics and always produces the
 // documented join result: pass-through for empty baseURL / absolute path,
-// single-slash junction otherwise. "产出合法 URL 或返回 error" (14-testing
-// §2.4) is formalized as: whenever both inputs are individually parsable by
-// url.Parse, the joined result must be parsable too (buildURL is total and
-// has no error return, so an unparsable output from parsable inputs would be
-// a robustness defect).
+// single-slash junction otherwise.
+//
+// Caller contract (buildURL doc, util.go; D-35): path MUST already be
+// percent-encoded and baseURL MUST be a valid http(s) URL or empty. buildURL
+// deliberately joins verbatim with no validation or encoding (04-conv F03
+// simple concatenation semantics, 12-perf zero-defense hot path), so
+// "产出合法 URL 或返回 error" (14-testing §2.4) is formalized as a
+// contract-scoped parsability check: for in-contract inputs the joined
+// result must be parsable by url.Parse (buildURL is total and has no error
+// return, so an unparsable output from contract-compliant inputs would be a
+// robustness defect). Out-of-contract joins (e.g. "//" + " " → "// ") are
+// the caller's responsibility and are filtered out of that check only — the
+// panic-safety, determinism, pass-through and fuzzURLJoinRef join-semantics
+// assertions are class-agnostic exact mirrors of the implementation and
+// remain asserted for EVERY input.
 func FuzzURLBuild(f *testing.F) {
 	f.Add("http://x.com/api", "/users")
 	f.Add("http://x.com/api", "users")
@@ -83,13 +133,14 @@ func FuzzURLBuild(f *testing.F) {
 				got, want, baseURL, path)
 		}
 
-		// Invariant: parsable inputs must yield a parsable URL.
-		if _, err := url.Parse(baseURL); err == nil {
-			if _, err := url.Parse(path); err == nil {
-				if _, err := url.Parse(got); err != nil {
-					t.Fatalf("joined URL unparsable: %q (baseURL=%q path=%q): %v",
-						got, baseURL, path, err)
-				}
+		// Invariant (contract-scoped, D-35): in-contract inputs must yield a
+		// parsable URL. The contract predicates are strictly stronger than
+		// "individually parsable" (e.g. " " and "//" parse but violate the
+		// contract), so the joined result is checked directly.
+		if fuzzURLBaseInContract(baseURL) && fuzzURLPathPreEncoded(path) {
+			if _, err := url.Parse(got); err != nil {
+				t.Fatalf("joined URL unparsable: %q (baseURL=%q path=%q): %v",
+					got, baseURL, path, err)
 			}
 		}
 	})
@@ -293,8 +344,9 @@ func FuzzHeaderMerge(f *testing.F) {
 //   - parseRetryAfter never returns a negative duration; its ok flag is
 //     deterministic; a parsable delay-seconds value yields exactly
 //     N*time.Duration(time.Second) with saturation instead of overflow; an
-//     HTTP-date clamps into [0, time.Until(date)+slack]; anything unparsable
-//     silently falls back to (0, false).
+//     HTTP-date clamps into [0, time.Until(date)+slack], saturating at max
+//     Duration when time.Until itself saturates (far-future dates, D-36);
+//     anything unparsable silently falls back to (0, false).
 func FuzzRetryCondition(f *testing.F) {
 	f.Add(200, "", false)
 	f.Add(500, "", false)
@@ -377,6 +429,20 @@ func FuzzRetryCondition(f *testing.F) {
 			if until := time.Until(when); until <= 0 {
 				if d > time.Second {
 					t.Fatalf("past HTTP-date %q MUST clamp to ~0, got %v", retryAfter, d)
+				}
+			} else if until > time.Duration(math.MaxInt64)-time.Second {
+				// Horizon-saturated (D-36): for far-future dates (e.g. year
+				// 7000) time.Until clamps to max Duration, so the
+				// until+time.Second bound below would wrap negative and
+				// report a false positive. The library MUST saturate
+				// identically instead of wrapping (same intent as the
+				// delay-seconds overflow branch above): d was computed
+				// moments earlier, so its real horizon is >= this until;
+				// d < until would mean the library wrapped. When until
+				// itself saturated this pins d == max Duration exactly.
+				if d < until {
+					t.Fatalf("saturated HTTP-date %q: d=%v below time.Until=%v (wrapped?)",
+						retryAfter, d, until)
 				}
 			} else if d > until+time.Second {
 				t.Fatalf("future HTTP-date %q: d=%v exceeds time.Until=%v", retryAfter, d, until)
