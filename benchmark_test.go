@@ -6,15 +6,25 @@ package resty
 //	B2  BenchmarkNoHooks_PostJSON      POST + JSON body encode, no Hook  allocs ≤ 15 (redline > 20)
 //	B5  BenchmarkWithCodec_JSON_Decode POST + SetResult + JSON decode    allocs ≤ 16 (redline > 22)
 //	B10 BenchmarkRequestBuilder_Chain  10 chained setters, tracking only (no redline)
-//	    BenchmarkStdlibBaseline_Get    bare net/http control on the same httptest server
+//	    BenchmarkStdlibBaseline_Get    bare net/http control on the same server
+//
+// Server topology (D-22): every network benchmark talks to an httptest
+// server running in a SEPARATE PROCESS (re-exec of this test binary with
+// RESTY_BENCH_SERVER=1). testing.B counts process-wide allocations, so an
+// in-process httptest server silently charged ~30+ server-side allocs to
+// every op; process isolation restores the client-only measurement the
+// 12-perf redlines assume. The full http.Transport path over loopback TCP is
+// preserved (14-testing §5.2 rule 3, no mock transports). All benchmarks
+// (resty and stdlib baseline) use the identical out-of-process server
+// setup, so cross-benchmark deltas stay same-caliber. Unit tests keep the
+// in-process httptest helpers (testutil_test.go) unchanged.
 //
 // BenchmarkStdlibBaseline_Get is the M2 control baseline for
 // BenchmarkNoHooks_Overhead (12-perf §5.1: allocs delta MUST == 0). D-21:
 // resty's zero-config path performs no context injection, so the bare
 // http.Client comparison is apples-to-apples.
 //
-// Measurement rules (14-testing §5.2): httptest.NewServer only (local
-// loopback, zero network jitter); 10 warm-up iterations before
+// Measurement rules (14-testing §5.2): 10 warm-up iterations before
 // b.ResetTimer(); b.ReportAllocs() always; -benchtime/-count are supplied
 // externally (SHOULD -benchtime=2s -count=10 for official runs). Benchmarks
 // MUST NOT run under -race (14-testing §2.5: race runs cover tests only).
@@ -22,13 +32,26 @@ package resty
 // M2-15: hook/retry benchmarks land here (B3/B4/B6~B9)
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
+
+// benchServerEnv marks the re-exec'd child process that hosts the
+// out-of-process benchmark server (D-22).
+const benchServerEnv = "RESTY_BENCH_SERVER"
+
+// benchServerTestName is the test that runs the server inside the child
+// process. It is selected via -test.run in the child and skipped everywhere
+// else, so full-suite runs (go test ./...) are unaffected.
+const benchServerTestName = "TestBenchServerProcess"
 
 // benchPayload is the small JSON document used by the POST/decode
 // benchmarks; it fits in one cache line pair so encoding cost stays
@@ -53,15 +76,96 @@ func benchJSONHandler() http.HandlerFunc {
 	}
 }
 
-// benchNewServer starts an httptest server closed via b.Cleanup. Cleanup
-// order is LIFO, so callers register releaseDefaultIdleConns AFTER this to
-// drop pooled keep-alive connections before the server closes (keeps the
-// package-wide goleak guard in leak_test.go green under -bench).
-func benchNewServer(b *testing.B, h http.HandlerFunc) *httptest.Server {
+// TestBenchServerProcess hosts the benchmark HTTP server inside a re-exec'd
+// child test binary (D-22). Protocol:
+//
+//   - readiness: the listener URL is printed as the first stdout line;
+//   - lifetime: the child blocks copying stdin until EOF, which happens when
+//     the parent closes the stdin pipe during cleanup OR when the parent
+//     process dies (pipe teardown by the OS) — so the server can never be
+//     orphaned on any platform, including Windows;
+//   - teardown: srv.Close() closes the listener and all tracked keep-alive
+//     connections, letting the child's goleak-guarded TestMain exit cleanly.
+//
+// Outside the child (RESTY_BENCH_SERVER unset) the test skips, keeping
+// `go test ./...` and -race runs green.
+func TestBenchServerProcess(t *testing.T) {
+	if os.Getenv(benchServerEnv) != "1" {
+		t.Skip("internal: runs only inside the re-exec'd benchmark server process (D-22)")
+	}
+
+	srv := httptest.NewServer(benchJSONHandler())
+	// Unbuffered write; the parent reads exactly this first line.
+	_, _ = io.WriteString(os.Stdout, srv.URL+"\n")
+
+	// Block until stdin closes: normal parent cleanup or parent death.
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	srv.Close()
+}
+
+// benchStartServerProcess re-execs this test binary as a child process that
+// serves benchJSONHandler on a loopback httptest server, and returns the
+// server base URL. The child is terminated via b.Cleanup (stdin close +
+// Kill + Wait), so no server process outlives a benchmark.
+//
+// Cleanup order is LIFO: callers register releaseDefaultIdleConns AFTER
+// this helper so the client-side idle keep-alive connections pooled in
+// http.DefaultTransport are dropped BEFORE the child is killed, keeping the
+// package-wide goleak guard (leak_test.go) green under -bench.
+//
+// Windows notes: exec.Command(os.Executable()) resolves the real binary path
+// regardless of CWD; Process.Kill maps to TerminateProcess; the stdin-EOF
+// path above is the primary graceful shutdown and Kill is the backstop.
+func benchStartServerProcess(b *testing.B) string {
 	b.Helper()
-	srv := httptest.NewServer(h)
-	b.Cleanup(srv.Close)
-	return srv
+
+	exe, err := os.Executable()
+	if err != nil {
+		b.Fatalf("locate test binary: %v", err)
+	}
+
+	cmd := exec.Command(exe, "-test.run", "^"+benchServerTestName+"$")
+	cmd.Env = append(os.Environ(), benchServerEnv+"=1")
+	cmd.Stderr = os.Stderr // child diagnostics surface in the parent run
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		b.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		b.Fatalf("stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		b.Fatalf("start server process: %v", err)
+	}
+
+	// Readiness handshake: first stdout line is the listener URL. If the
+	// child dies first, the pipe closes and Scan returns an error.
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		b.Fatalf("server process produced no address: %v", err)
+	}
+	url := strings.TrimSpace(line)
+	if !strings.HasPrefix(url, "http://") {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		b.Fatalf("server process printed unexpected address %q", url)
+	}
+
+	b.Cleanup(func() {
+		// Graceful: EOF on stdin makes the child srv.Close() and exit 0.
+		_ = stdin.Close()
+		// Backstop: force-kill in case the child is wedged. Errors are
+		// ignored on both calls — the process may already be gone.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	return url
 }
 
 // benchWarmupGet runs the 10 warm-up iterations mandated by 14-testing §5.2
@@ -78,10 +182,10 @@ func benchWarmupGet(b *testing.B, fn func() error) {
 // BenchmarkNoHooks_Get is B1: bare GET with a zero-Hook client and no
 // SetResult. Target allocs/op ≤ 8, CI redline > 12 (14-testing §5.1).
 func BenchmarkNoHooks_Get(b *testing.B) {
-	srv := benchNewServer(b, benchJSONHandler())
+	srvURL := benchStartServerProcess(b)
 	b.Cleanup(releaseDefaultIdleConns)
 
-	client := New().SetBaseURL(srv.URL)
+	client := New().SetBaseURL(srvURL)
 
 	benchWarmupGet(b, func() error {
 		_, err := client.R().Get("/ping")
@@ -102,10 +206,10 @@ func BenchmarkNoHooks_Get(b *testing.B) {
 // built-in jsonEncoder, zero Hooks, no SetResult. Target allocs/op ≤ 15,
 // CI redline > 20 (14-testing §5.1).
 func BenchmarkNoHooks_PostJSON(b *testing.B) {
-	srv := benchNewServer(b, benchJSONHandler())
+	srvURL := benchStartServerProcess(b)
 	b.Cleanup(releaseDefaultIdleConns)
 
-	client := New().SetBaseURL(srv.URL)
+	client := New().SetBaseURL(srvURL)
 	payload := benchPayload{Name: "bench", Value: 42}
 
 	benchWarmupGet(b, func() error {
@@ -128,10 +232,10 @@ func BenchmarkNoHooks_PostJSON(b *testing.B) {
 // registry. Target allocs/op ≤ 16, CI redline > 22 (14-testing §5.1;
 // 12-perf global redline allocs ≤ 16).
 func BenchmarkWithCodec_JSON_Decode(b *testing.B) {
-	srv := benchNewServer(b, benchJSONHandler())
+	srvURL := benchStartServerProcess(b)
 	b.Cleanup(releaseDefaultIdleConns)
 
-	client := New().SetBaseURL(srv.URL)
+	client := New().SetBaseURL(srvURL)
 	payload := benchPayload{Name: "bench", Value: 42}
 	var out benchPayload
 
@@ -155,9 +259,9 @@ func BenchmarkWithCodec_JSON_Decode(b *testing.B) {
 }
 
 // BenchmarkRequestBuilder_Chain is B10 (tracking, no redline): 10 chained
-// setters on a fresh Request, builder cost only — nothing is executed, so no
-// server or connection warm-up is involved beyond a discardable warm-up
-// loop. CI tracks the allocs/op trend (14-testing §5.1 auxiliary table).
+// setters on a fresh Request, builder cost only — nothing is executed, so
+// no server process or connection warm-up is involved. CI tracks the
+// allocs/op trend (14-testing §5.1 auxiliary table).
 func BenchmarkRequestBuilder_Chain(b *testing.B) {
 	client := New()
 	payload := benchPayload{Name: "bench", Value: 42}
@@ -208,15 +312,15 @@ func benchStdlibGet(c *http.Client, url string) error {
 
 // BenchmarkStdlibBaseline_Get is the bare net/http control baseline: a
 // zero-value http.Client (same http.DefaultTransport as a zero-config New())
-// issuing the equivalent GET against the same httptest server as B1. It
-// exists so M2's BenchmarkNoHooks_Overhead can assert allocs delta == 0
+// issuing the equivalent GET against the same out-of-process server as B1.
+// It exists so M2's BenchmarkNoHooks_Overhead can assert allocs delta == 0
 // (12-perf §5.1); no allocs redline applies to the baseline itself.
 func BenchmarkStdlibBaseline_Get(b *testing.B) {
-	srv := benchNewServer(b, benchJSONHandler())
+	srvURL := benchStartServerProcess(b)
 	b.Cleanup(releaseDefaultIdleConns)
 
 	httpClient := &http.Client{}
-	url := srv.URL + "/ping"
+	url := srvURL + "/ping"
 
 	benchWarmupGet(b, func() error {
 		return benchStdlibGet(httpClient, url)
