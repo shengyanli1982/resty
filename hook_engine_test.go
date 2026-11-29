@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -1258,9 +1259,260 @@ func TestHookNameForID(t *testing.T) {
 		{HookIDOnAfterResponse, "OnAfterResponse"},
 		{HookIDOnRequestBuilt, "OnRequestBuilt"},
 		{HookIDOnAfterDecode, "OnAfterDecode"},
+		// M3-G coverage addition: the M3-05 event-hook IDs (hook_engine.go
+		// hookNameForID OnError/OnRetry/OnPanic cases, 13-obs §2.3 hook_name).
+		{HookIDOnError, "OnError"},
+		{HookIDOnRetry, "OnRetry"},
+		{HookIDOnPanic, "OnPanic"},
 		{"HK-999", "HK-999"}, // unknown ID → the ID itself (never empty)
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, hookNameForID(tt.hookID), "hookNameForID(%q)", tt.hookID)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// M3-G coverage wave (cov* prefix; shared covLogSink lives in
+// coverage_gap_test.go): the M3-05 observation helpers (hookTimerStart timed
+// arm, observeHookDispatch slow-hook warning + timed V(2) trace), the
+// logHookPanic sink arm, the safeCallRawRequestHook recover arm and the
+// per-segment ctx.Err() guards of the three pipeline dispatchers.
+// ---------------------------------------------------------------------------
+
+// TestCovHookObservation_SlowHook covers hook_engine.go hookTimerStart
+// (positive-threshold arm) and observeHookDispatch (timed slow-hook warning +
+// timed V(2) "hook dispatched" trace): with SetSlowHookThreshold(1ns) a
+// sleeping HK-001 hook MUST produce the V(1) "slow hook detected" line — a
+// notable-degradation event, NOT an Error (hook spec §5.2.1/§8.1.2, 13-obs
+// §2.2) — and every timed dispatch MUST carry duration_us at V(2) (13-obs
+// §2.2 V(2) row; §2.3 field whitelist).
+func TestCovHookObservation_SlowHook(t *testing.T) {
+	sink := &covLogSink{enabledFn: func(level int) bool { return level <= 2 }}
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	c := newTestClient(t, srv)
+	c.SetLogger(logr.New(sink))
+	c.SetSlowHookThreshold(time.Nanosecond)
+	c.OnBeforeRequest(func(context.Context, *Request) error {
+		time.Sleep(2 * time.Millisecond) // comfortably over the 1ns threshold
+		return nil
+	})
+	t.Cleanup(releaseDefaultIdleConns)
+
+	resp, err := c.R().Get("/")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+
+	var sawSlow, sawTimedDispatch bool
+	for _, e := range sink.infoEntries() {
+		switch e.msg {
+		case "slow hook detected":
+			sawSlow = true
+			assert.Equal(t, 1, e.level, "the slow-hook warning is a V(1) event (13-obs §2.2)")
+			if v, ok := e.kvValue("hook_id"); ok {
+				assert.Equal(t, HookIDOnBeforeRequest, v)
+			}
+			if v, ok := e.kvValue("hook_name"); ok {
+				assert.Equal(t, "OnBeforeRequest", v)
+			}
+			if v, ok := e.kvValue("level"); ok {
+				assert.Equal(t, "client", v)
+			}
+			assert.True(t, e.hasKVKey("index"), "index is part of the §2.3 whitelist")
+			assert.True(t, e.hasKVKey("duration_ms"), "the warning MUST carry duration_ms")
+		case "hook dispatched":
+			if e.hasKVKey("duration_us") {
+				sawTimedDispatch = true
+				assert.Equal(t, 2, e.level, "the dispatch trace is a V(2) event (13-obs §2.2)")
+			}
+		}
+	}
+	assert.True(t, sawSlow,
+		"SetSlowHookThreshold(1ns) + a 2ms hook MUST trip the slow-hook warning (hook spec §5.2.1)")
+	assert.True(t, sawTimedDispatch,
+		"with timing active the V(2) trace MUST carry duration_us (13-obs §2.2)")
+	assert.Equal(t, 0, sink.errorCount(),
+		"a slow hook is a V(1) degradation event, NOT an Error (hook spec §8.1.2)")
+}
+
+// TestCovHookPanic_RequestBuilt covers hook_engine.go safeCallRawRequestHook
+// (recover arm) and logHookPanic (attached-sink arm): a panicking HK-010 hook
+// MUST surface as *HookError{Panicked:true} with the HK-010 coordinates,
+// fire HK-006 exactly once with the raw value and emit the logr.Error line
+// (hook spec §5.1.2 PANIC PATH, §4.1.1 HK-010; 13-obs §2.2 "Hook panic").
+func TestCovHookPanic_RequestBuilt(t *testing.T) {
+	sink := &covLogSink{}
+	var panicCalls atomic.Int32
+	var panicValue atomic.Value
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	c := newTestClient(t, srv)
+	c.SetLogger(logr.New(sink))
+	c.OnPanic(func(_ context.Context, _ *Request, recovered any) {
+		panicCalls.Add(1)
+		panicValue.Store(recovered)
+	})
+	c.OnRequestBuilt(func(context.Context, *http.Request) error {
+		panic("cov-request-built-boom")
+	})
+	t.Cleanup(releaseDefaultIdleConns)
+
+	_, err := c.R().Get("/")
+	require.Error(t, err, "a panicking HK-010 hook MUST abort the attempt")
+
+	var he *HookError
+	require.ErrorAs(t, err, &he, "the panic MUST convert to *HookError (hook spec B.8)")
+	assert.True(t, he.Panicked)
+	assert.Equal(t, HookIDOnRequestBuilt, he.HookID)
+	assert.Equal(t, "OnRequestBuilt", he.HookName,
+		"HookName carries the human-readable name (11-api §7.3)")
+	assert.Equal(t, "client", he.Level)
+	assert.Equal(t, 0, he.Index)
+	require.Error(t, he.Err)
+	assert.Contains(t, he.Err.Error(), "cov-request-built-boom")
+
+	assert.Equal(t, int32(1), panicCalls.Load(), "HK-006 MUST fire exactly once (T-12)")
+	assert.Equal(t, "cov-request-built-boom", panicValue.Load(),
+		"HK-006 receives the RAW recover() value, never wrapped (T-12)")
+	assert.GreaterOrEqual(t, sink.errorCount(), 1,
+		"logHookPanic MUST log at Error when a sink is attached (13-obs §2.2)")
+}
+
+// TestCovDispatch_ContextCancellation covers the per-segment ctx.Err() guard
+// arms of the three pipeline dispatchers (hook_engine.go
+// dispatchRequestHooks/dispatchRawRequestHooks/dispatchResponseHooks): once
+// the context is canceled the remaining hooks of EVERY segment are skipped
+// and the raw context error is returned (hook spec §5.1.1, T-20/T-64
+// cancellation contract). Direct dispatcher calls keep the cancellation
+// point deterministic: either the ctx is canceled up front (segment 1 guard)
+// or a running hook cancels it (segment 2 guard).
+func TestCovDispatch_ContextCancellation(t *testing.T) {
+	httpReq := httptest.NewRequest(http.MethodGet, "http://resty.invalid/", nil)
+
+	t.Run("HK-001 request segment guard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := New()
+		var clientRan, requestRan bool
+		c.OnBeforeRequest(func(context.Context, *Request) error {
+			clientRan = true
+			cancel() // the client hook cancels mid-chain
+			return nil
+		})
+		r := c.R()
+		r.OnBeforeRequest(func(context.Context, *Request) error { requestRan = true; return nil })
+
+		err := c.dispatchRequestHooks(ctx, r)
+		assert.ErrorIs(t, err, context.Canceled, "the raw ctx error is returned (T-20)")
+		assert.True(t, clientRan, "the client segment ran before the cancellation")
+		assert.False(t, requestRan, "the request segment MUST be skipped after cancellation")
+	})
+
+	t.Run("HK-010 client segment guard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // canceled up front
+		defer cancel()
+		c := New()
+		var clientRan bool
+		c.OnRequestBuilt(func(context.Context, *http.Request) error { clientRan = true; return nil })
+		r := c.R()
+
+		err := c.dispatchRawRequestHooks(ctx, r, httpReq)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.False(t, clientRan, "a pre-canceled ctx MUST skip even the first segment")
+	})
+
+	t.Run("HK-010 request segment guard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := New()
+		var clientRan, requestRan bool
+		c.OnRequestBuilt(func(context.Context, *http.Request) error {
+			clientRan = true
+			cancel()
+			return nil
+		})
+		r := c.R()
+		r.OnRequestBuilt(func(context.Context, *http.Request) error { requestRan = true; return nil })
+
+		err := c.dispatchRawRequestHooks(ctx, r, httpReq)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.True(t, clientRan)
+		assert.False(t, requestRan, "the request segment MUST be skipped after cancellation")
+	})
+
+	t.Run("HK-002 reverse request segment guard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // canceled up front
+		defer cancel()
+		c := New() // reverseResponseHooks defaults to true
+		var requestRan bool
+		r := c.R()
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error { requestRan = true; return nil })
+		resp := newResponse(r, nil, nil, time.Time{}, nil)
+
+		err := c.dispatchResponseHooks(ctx, r, resp)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.False(t, requestRan,
+			"reverse order walks the request segment first — a pre-canceled ctx skips it")
+	})
+
+	t.Run("HK-002 reverse client segment guard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := New() // reverse: request segment exits first, then client segment
+		var requestRan, clientRan bool
+		r := c.R()
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			requestRan = true
+			cancel()
+			return nil
+		})
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error { clientRan = true; return nil })
+		resp := newResponse(r, nil, nil, time.Time{}, nil)
+
+		err := c.dispatchResponseHooks(ctx, r, resp)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.True(t, requestRan)
+		assert.False(t, clientRan, "the client segment MUST be skipped after cancellation")
+	})
+
+	t.Run("HK-002 forward client segment guard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // canceled up front
+		defer cancel()
+		c := New()
+		c.SetReverseResponseHooks(false) // escape hatch: forward Client→Request
+		var clientRan bool
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error { clientRan = true; return nil })
+		r := c.R()
+		resp := newResponse(r, nil, nil, time.Time{}, nil)
+
+		err := c.dispatchResponseHooks(ctx, r, resp)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.False(t, clientRan, "forward mode: a pre-canceled ctx skips the client segment")
+	})
+
+	t.Run("HK-002 forward request segment guard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := New()
+		c.SetReverseResponseHooks(false)
+		var clientRan, requestRan bool
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			clientRan = true
+			cancel()
+			return nil
+		})
+		r := c.R()
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error { requestRan = true; return nil })
+		resp := newResponse(r, nil, nil, time.Time{}, nil)
+
+		err := c.dispatchResponseHooks(ctx, r, resp)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.True(t, clientRan)
+		assert.False(t, requestRan, "the request segment MUST be skipped after cancellation")
+	})
 }

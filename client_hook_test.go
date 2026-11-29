@@ -565,3 +565,115 @@ func TestPlugin_NoMatchingInterface(t *testing.T) {
 	_, err3 := c.R().Get(srv.URL)
 	require.Error(t, err3, "the client stays in the rejected state")
 }
+
+// ---------------------------------------------------------------------------
+// M3-G coverage wave (cov* prefix): the frozen post-Build no-op arm of every
+// registration method (hook spec §6.1.3 v1 convention, D-27) and the Use
+// V(2) plugin-identity block (§6.2, appendix B.9).
+// ---------------------------------------------------------------------------
+
+// cov-wave typed no-op hooks (own prefix; mirror the hook9Noop* family of
+// hook_engine_test.go so this file borrows no foreign-prefixed helpers).
+func covNoopRequestHook(context.Context, *Request) error         { return nil }
+func covNoopRawRequestHook(context.Context, *http.Request) error { return nil }
+func covNoopResponseHook(context.Context, *Request, *Response) error {
+	return nil
+}
+func covNoopAfterDecodeHook(context.Context, *Request, *Response, any, error) {}
+func covNoopErrorHook(context.Context, *Request, *Response, error)            {}
+func covNoopRetryHook(context.Context, *Request, *Response, error, int)       {}
+func covNoopPanicHook(context.Context, *Request, any)                         {}
+func covNoopRetryCondition(context.Context, *Request, *Response, error) bool  { return false }
+
+// covIdentityPlugin is a BeforeRequestPlugin that also implements the
+// optional Namer and Versioner identity interfaces (hook spec §6.2, B.9).
+type covIdentityPlugin struct{}
+
+// OnBeforeRequest implements BeforeRequestPlugin.
+func (covIdentityPlugin) OnBeforeRequest(context.Context, *Request) error { return nil }
+
+// Name implements Namer.
+func (covIdentityPlugin) Name() string { return "cov-plugin" }
+
+// Version implements Versioner.
+func (covIdentityPlugin) Version() string { return "v9.9.9" }
+
+// TestCovHookRegistration_AfterBuild_NoOp covers the post-Build frozen arm
+// of all nine Client-level registration methods (client_hook.go
+// OnBeforeRequest/OnRequestBuilt/OnAfterResponse/OnError/AddRetryCondition/
+// OnRetry/OnPanic/OnAfterDecode/Use): after Build() every registration is a
+// silent no-op — each method still returns the receiver, the registries keep
+// their pre-Build length and NO deferred error is recorded (D-27; only the
+// HK-007 WrapTransport exception routes through c.err).
+func TestCovHookRegistration_AfterBuild_NoOp(t *testing.T) {
+	c := New()
+	require.NoError(t, c.Build())
+
+	registrations := []struct {
+		name string
+		call func() *Client
+	}{
+		{"OnBeforeRequest", func() *Client { return c.OnBeforeRequest(covNoopRequestHook) }},
+		{"OnRequestBuilt", func() *Client { return c.OnRequestBuilt(covNoopRawRequestHook) }},
+		{"OnAfterResponse", func() *Client { return c.OnAfterResponse(covNoopResponseHook) }},
+		{"OnError", func() *Client { return c.OnError(covNoopErrorHook) }},
+		{"AddRetryCondition", func() *Client { return c.AddRetryCondition(covNoopRetryCondition) }},
+		{"OnRetry", func() *Client { return c.OnRetry(covNoopRetryHook) }},
+		{"OnPanic", func() *Client { return c.OnPanic(covNoopPanicHook) }},
+		{"OnAfterDecode", func() *Client { return c.OnAfterDecode(covNoopAfterDecodeHook) }},
+		{"Use", func() *Client { return c.Use(covIdentityPlugin{}) }},
+	}
+	for _, reg := range registrations {
+		assert.Same(t, c, reg.call(), "%s MUST keep returning the receiver after Build", reg.name)
+	}
+
+	snap := c.Hooks()
+	m210AssertClientInfos(t, snap.BeforeRequest, 0)
+	m210AssertClientInfos(t, snap.RequestBuilt, 0)
+	m210AssertClientInfos(t, snap.AfterResponse, 0)
+	m210AssertClientInfos(t, snap.OnError, 0)
+	m210AssertClientInfos(t, snap.RetryCondition, 0)
+	m210AssertClientInfos(t, snap.OnRetry, 0)
+	m210AssertClientInfos(t, snap.OnPanic, 0)
+	m210AssertClientInfos(t, snap.AfterDecode, 0)
+
+	assert.NoError(t, c.Build(),
+		"the frozen hook-registration no-op MUST NOT record a deferred error (D-27)")
+}
+
+// TestCovUse_PluginIdentityLogged covers the V(2) registration-identity
+// block of client_hook.go Use (hook spec §6.2: a plugin implementing Namer
+// and/or Versioner is announced with plugin_name/plugin_version at V(2),
+// level check first per 13-obs §2.4).
+func TestCovUse_PluginIdentityLogged(t *testing.T) {
+	sink := &covLogSink{enabledFn: func(level int) bool { return level <= 2 }}
+	c := New()
+	c.SetLogger(logr.New(sink))
+
+	assert.Same(t, c, c.Use(covIdentityPlugin{}), "Use MUST keep chaining")
+
+	// The plugin's HK-001 method value registered...
+	snap := c.Hooks()
+	m210AssertClientInfos(t, snap.BeforeRequest, 1)
+
+	// ...and the identity line fired at V(2) with both fields (§6.2).
+	var found bool
+	for _, e := range sink.infoEntries() {
+		if e.msg != "resty: plugin registered" {
+			continue
+		}
+		found = true
+		assert.Equal(t, 2, e.level, "the identity line is a V(2) trace event (13-obs §2.2)")
+		if v, ok := e.kvValue("plugin_name"); ok {
+			assert.Equal(t, "cov-plugin", v)
+		} else {
+			t.Errorf("plugin_name MUST be present for a Namer plugin")
+		}
+		if v, ok := e.kvValue("plugin_version"); ok {
+			assert.Equal(t, "v9.9.9", v)
+		} else {
+			t.Errorf("plugin_version MUST be present for a Versioner plugin")
+		}
+	}
+	assert.True(t, found, "a Namer+Versioner plugin MUST be announced at V(2) (hook spec §6.2)")
+}

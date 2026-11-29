@@ -1,0 +1,414 @@
+package resty
+
+// request_debug_test.go covers the Debug/Curl output cases T-176~T-178
+// (14-testing §3.2.10), M3-09.
+//
+// Assertion SSOT (no expectations derived from the implementation):
+//   - 13-observability §2.4 (Enabled() gate consulted before emitting;
+//     parameters MUST NOT be constructed when the level is off)
+//   - 13-observability §2.5 (sensitive headers replaced with "<redacted>")
+//   - 13-observability §5.1 (curl output format: starts with curl, -X/-H/-d
+//     elements, single-quoted arguments, 4096-byte body truncation marker)
+//   - 13-observability §5.3 (SetDebug artifacts all at V(1); effective
+//     debug = request OR client level; debug mode auto-enables curl output)
+//   - 11-api-design §3.8 (SetDebug / EnableCurlOutput contracts)
+//
+// D-33 (Orchestrator ruling — registered per the task card in
+// TestDebug_CurlOutput_SanitizesAuth): the redaction SSOT is 13-obs §2.5,
+// which replaces the sensitive header value WHOLE with "<redacted>". The
+// "Bearer [REDACTED]" literal in the 14-testing §3.2.10 table keeps the
+// scheme prefix and is NOT adopted.
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// dbgReleaseIdleConns closes the idle keep-alive connections pooled by the
+// shared http.DefaultTransport so the package-level goleak guard
+// (leak_test.go TestMain) sees no leftover net/http goroutines after the
+// debug tests (task rule: per-file helper prefix).
+func dbgReleaseIdleConns() {
+	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+}
+
+// dbgLogEntry is one recorded logr Info call: the V-level, the message and
+// the flattened key/value arguments.
+type dbgLogEntry struct {
+	level int
+	msg   string
+	kvs   []any
+}
+
+// rendered flattens the entry (message plus every kv token) into a single
+// searchable string, so artifact assertions never depend on whether a piece
+// of information travels as the message or as a structured field.
+func (e dbgLogEntry) rendered() string {
+	var b strings.Builder
+	b.WriteString(e.msg)
+	for _, kv := range e.kvs {
+		b.WriteByte(' ')
+		fmt.Fprintf(&b, "%v", kv)
+	}
+	return b.String()
+}
+
+// kvValue returns the value recorded for the given structured-field key.
+func (e dbgLogEntry) kvValue(key string) (any, bool) {
+	for i := 0; i+1 < len(e.kvs); i += 2 {
+		if k, ok := e.kvs[i].(string); ok && k == key {
+			return e.kvs[i+1], true
+		}
+	}
+	return nil, false
+}
+
+// hasKVKey reports whether the entry carries the given structured-field key.
+func (e dbgLogEntry) hasKVKey(key string) bool {
+	_, ok := e.kvValue(key)
+	return ok
+}
+
+// dbgLogSink is a recording logr.LogSink for the debug tests — the same
+// minimal shape as middleware_test.go midLogSink, rebuilt under this file's
+// dbg* prefix (task rule: no cross-file borrowing of private helpers).
+// enabledFn decides which V-levels pass the Enabled gate; the zero sink
+// disables every level. All counters are mutex-guarded: the sink is called
+// from the request goroutine and read from the test goroutine.
+type dbgLogSink struct {
+	mu           sync.Mutex
+	enabledFn    func(level int) bool
+	entries      []dbgLogEntry
+	errCalls     int
+	enabledCalls int
+}
+
+// dbgEnableV01 enables V(0) and V(1) but keeps V(2) hook tracing out of the
+// recordings: every debug artifact under test is V(1) (13-obs §5.3).
+func dbgEnableV01(level int) bool { return level <= 1 }
+
+// Init implements logr.LogSink.
+func (s *dbgLogSink) Init(logr.RuntimeInfo) {}
+
+// Enabled implements logr.LogSink and counts the gate consultations — the
+// observable half of the §2.4 level-check-first rule asserted in T-178.
+func (s *dbgLogSink) Enabled(level int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enabledCalls++
+	return s.enabledFn != nil && s.enabledFn(level)
+}
+
+// Info implements logr.LogSink and records the call verbatim.
+func (s *dbgLogSink) Info(level int, msg string, kv ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, dbgLogEntry{
+		level: level,
+		msg:   msg,
+		kvs:   append([]any(nil), kv...),
+	})
+}
+
+// Error implements logr.LogSink and counts error-level calls; the debug
+// success paths under test MUST never log at Error (13-obs §2.2: Error is
+// reserved for unrecoverable failures).
+func (s *dbgLogSink) Error(error, string, ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errCalls++
+}
+
+// WithValues implements logr.LogSink; the recording sink stays the single
+// collection point.
+func (s *dbgLogSink) WithValues(...any) logr.LogSink { return s }
+
+// WithName implements logr.LogSink.
+func (s *dbgLogSink) WithName(string) logr.LogSink { return s }
+
+// infoEntries snapshots the recorded Info calls.
+func (s *dbgLogSink) infoEntries() []dbgLogEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]dbgLogEntry(nil), s.entries...)
+}
+
+// counts snapshots the (info, error, enabled-gate) call counters.
+func (s *dbgLogSink) counts() (info, errs, enabled int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.entries), s.errCalls, s.enabledCalls
+}
+
+// dbgFindCurl returns the recorded curl artifact: the entry whose message
+// starts with "curl" (14-testing T-178: the output MUST begin with curl;
+// 13-obs §5.1 routes it to the client logger at V(1)).
+func dbgFindCurl(s *dbgLogSink) (string, bool) {
+	for _, e := range s.infoEntries() {
+		if strings.HasPrefix(e.msg, "curl") {
+			return e.msg, true
+		}
+	}
+	return "", false
+}
+
+// dbgNewClient builds a test client against srv with the recording sink
+// injected through the public SetLogger API (M3-04) and registers the
+// idle-connection cleanup for the goleak guard.
+func dbgNewClient(t *testing.T, srv *httptest.Server, sink *dbgLogSink) *Client {
+	t.Helper()
+	c := newTestClient(t, srv)
+	c.SetLogger(logr.New(sink))
+	t.Cleanup(dbgReleaseIdleConns)
+	return c
+}
+
+// TestDebug_OutputToLogger is T-176 (14-testing §3.2.10): with
+// SetDebug(true) and a mock logger, the logger MUST receive a request
+// summary and a response summary. Per 13-obs §5.3 both artifacts are V(1);
+// the request summary carries method/url/body size under the §2.3 fixed
+// field names and the response summary carries the status code, the
+// response headers and the body digest (first 512 bytes — the small fixture
+// body is far below the cap, so it MUST appear in full).
+func TestDebug_OutputToLogger(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Dbg-Echo", "t176-value")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("t176-response-digest"))
+	})
+	sink := &dbgLogSink{enabledFn: dbgEnableV01}
+	c := dbgNewClient(t, srv, sink)
+	c.SetDebug(true)
+
+	resp, err := c.R().Get("/dbg-t176")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+
+	entries := sink.infoEntries()
+	require.NotEmpty(t, entries, "debug mode MUST emit log artifacts")
+
+	// Request summary (13-obs §5.3 row 1): method, URL and body size under
+	// the §2.3 fixed field names, at V(1).
+	var reqSummary *dbgLogEntry
+	for i := range entries {
+		if entries[i].hasKVKey("method") && entries[i].hasKVKey("url") {
+			reqSummary = &entries[i]
+			break
+		}
+	}
+	require.NotNil(t, reqSummary, "V(1) request summary with method/url fields MUST be logged")
+	assert.Equal(t, 1, reqSummary.level, "request summary is V(1) (13-obs §5.3)")
+	methodVal, _ := reqSummary.kvValue("method")
+	urlVal, _ := reqSummary.kvValue("url")
+	assert.Equal(t, http.MethodGet, fmt.Sprintf("%v", methodVal))
+	assert.Equal(t, srv.URL+"/dbg-t176", fmt.Sprintf("%v", urlVal),
+		"the url field carries the full request URL (§2.3)")
+	assert.True(t, reqSummary.hasKVKey("body_size"),
+		"request summary carries the body size (§5.3)")
+
+	// Response summary (13-obs §5.3 row 2): status code, response headers
+	// and the body digest, at V(1). The search is rendering-agnostic: the
+	// status may travel as text ("200 OK") or as a structured field.
+	var respSummary *dbgLogEntry
+	for i := range entries {
+		r := entries[i].rendered()
+		if strings.Contains(r, "200") && strings.Contains(r, "t176-response-digest") {
+			respSummary = &entries[i]
+			break
+		}
+	}
+	require.NotNil(t, respSummary, "V(1) response summary with status and body digest MUST be logged")
+	assert.Equal(t, 1, respSummary.level, "response summary is V(1) (13-obs §5.3)")
+	assert.Contains(t, respSummary.rendered(), "X-Dbg-Echo",
+		"response summary carries the response headers (§5.3)")
+}
+
+// TestDebug_CurlOutput_SanitizesAuth is T-177 (14-testing §3.2.10): the
+// curl output MUST redact sensitive headers (Authorization and Cookie per
+// 13-obs §2.5).
+//
+// D-33 (Orchestrator ruling — registered here per the task card): the
+// sensitive header value is replaced WHOLE with "<redacted>" (13-obs §2.5,
+// the redaction SSOT; see also the §5.1 example line
+// "-H 'Authorization: <redacted>'"). The "Bearer [REDACTED]" literal in the
+// 14-testing table keeps the scheme prefix and is NOT adopted. Redaction is
+// display-only: the wire request MUST still carry the real credentials.
+func TestDebug_CurlOutput_SanitizesAuth(t *testing.T) {
+	var mu sync.Mutex
+	var gotAuth, gotCookie string
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotCookie = r.Header.Get("Cookie")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	sink := &dbgLogSink{enabledFn: dbgEnableV01}
+	c := dbgNewClient(t, srv, sink)
+
+	resp, err := c.R().
+		EnableCurlOutput().
+		SetBearerAuthToken("t177-secret-token").
+		SetHeader("Cookie", "sid=t177-session").
+		Post("/t177")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+
+	curlOut, ok := dbgFindCurl(sink)
+	require.True(t, ok, "the curl artifact MUST reach the logger (13-obs §5.1)")
+
+	// D-33: whole-value replacement with "<redacted>" — no scheme prefix
+	// survives, and none of the secret values leak in any form.
+	assert.Contains(t, curlOut, "Authorization: <redacted>")
+	assert.Contains(t, curlOut, "Cookie: <redacted>")
+	assert.NotContains(t, curlOut, "t177-secret-token")
+	assert.NotContains(t, curlOut, "t177-session")
+	assert.NotContains(t, curlOut, "[REDACTED]",
+		"the 14-testing literal is superseded by D-33 (13-obs §2.5 SSOT)")
+
+	// Display-only redaction: the server still receives the real headers.
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, "Bearer t177-secret-token", gotAuth)
+	assert.Equal(t, "sid=t177-session", gotCookie)
+}
+
+// TestDebug_CurlOutput_FormatValid is T-178 (14-testing §3.2.10 plus the
+// task-card expansion): the curl output MUST start with "curl" and carry
+// the -X/-H/-d elements and the URL; a body over 4096 bytes MUST carry the
+// truncation marker (13-obs §5.1); single quotes MUST be shell-escaped
+// (§5.1); an effective debug switch (client OR request level) auto-enables
+// the curl artifact (§5.3); and with the V(1) gate closed nothing may be
+// logged — the §2.4 level-check-first rule (task-card option: zero log
+// calls proven with a counting sink).
+func TestDebug_CurlOutput_FormatValid(t *testing.T) {
+	okHandler := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+
+	t.Run("Elements", func(t *testing.T) {
+		srv := newTestServer(t, okHandler)
+		sink := &dbgLogSink{enabledFn: dbgEnableV01}
+		c := dbgNewClient(t, srv, sink)
+
+		resp, err := c.R().
+			EnableCurlOutput().
+			SetHeader("X-T178", "v178").
+			SetBody("t178-body").
+			Post("/t178-format?q=1")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		curlOut, ok := dbgFindCurl(sink)
+		require.True(t, ok, "the curl artifact MUST reach the logger")
+		assert.True(t, strings.HasPrefix(curlOut, "curl"),
+			"output MUST start with curl (14-testing T-178)")
+		assert.Contains(t, curlOut, "-X POST", "method element (13-obs §5.1)")
+		assert.Contains(t, curlOut, "'"+srv.URL+"/t178-format?q=1'",
+			"URL element, single-quoted (§5.1)")
+		assert.Contains(t, curlOut, "-H 'X-T178: v178'",
+			"header element, single-quoted (§5.1)")
+		assert.Contains(t, curlOut, "-d 't178-body'", "body element (§5.1)")
+	})
+
+	t.Run("BodyTruncatedOver4096", func(t *testing.T) {
+		// 5000-byte body: "HEAD178" + filler + "TAIL178" — the head survives
+		// the 4096-byte limit, the tail MUST NOT be rendered.
+		body := "HEAD178" + strings.Repeat("x", 5000-len("HEAD178")-len("TAIL178")) + "TAIL178"
+		require.Equal(t, 5000, len(body))
+
+		srv := newTestServer(t, okHandler)
+		sink := &dbgLogSink{enabledFn: dbgEnableV01}
+		c := dbgNewClient(t, srv, sink)
+
+		resp, err := c.R().EnableCurlOutput().SetBody(body).Post("/t178-trunc")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		curlOut, ok := dbgFindCurl(sink)
+		require.True(t, ok)
+		// 13-obs §5.1: bodies over 4096 bytes are truncated and annotated
+		// with the "... (truncated, total N bytes)" marker.
+		assert.Contains(t, curlOut, "(truncated, total 5000 bytes)", "truncation marker (§5.1)")
+		assert.Contains(t, curlOut, "HEAD178", "the leading bytes survive the truncation")
+		assert.NotContains(t, curlOut, "TAIL178", "bytes past the 4096 limit MUST NOT be rendered")
+	})
+
+	t.Run("ShellEscapesSingleQuotes", func(t *testing.T) {
+		srv := newTestServer(t, okHandler)
+		sink := &dbgLogSink{enabledFn: dbgEnableV01}
+		c := dbgNewClient(t, srv, sink)
+
+		resp, err := c.R().
+			EnableCurlOutput().
+			SetHeader("X-T178-Quote", "a'b").
+			SetBody("it's t178").
+			Post("/t178-quote")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		curlOut, ok := dbgFindCurl(sink)
+		require.True(t, ok)
+		// 13-obs §5.1: arguments are single-quoted, so an embedded single
+		// quote MUST use the POSIX close-escape-reopen sequence '\'' — the
+		// only shell-correct rendering inside a single-quoted argument.
+		assert.Contains(t, curlOut, `a'\''b`, "header-value single quote is shell-escaped")
+		assert.Contains(t, curlOut, `it'\''s t178`, "body single quote is shell-escaped")
+	})
+
+	t.Run("EffectiveDebug_ClientLevel_AutoCurl", func(t *testing.T) {
+		srv := newTestServer(t, okHandler)
+		sink := &dbgLogSink{enabledFn: dbgEnableV01}
+		c := dbgNewClient(t, srv, sink)
+		c.SetDebug(true) // EnableCurlOutput is deliberately NOT called
+
+		resp, err := c.R().Get("/t178-eff-client")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		_, ok := dbgFindCurl(sink)
+		assert.True(t, ok, "debug mode auto-enables the curl artifact (13-obs §5.3)")
+	})
+
+	t.Run("EffectiveDebug_RequestLevel_AutoCurl", func(t *testing.T) {
+		srv := newTestServer(t, okHandler)
+		sink := &dbgLogSink{enabledFn: dbgEnableV01}
+		c := dbgNewClient(t, srv, sink) // client-level debug stays off
+
+		resp, err := c.R().SetDebug(true).Get("/t178-eff-request")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		_, ok := dbgFindCurl(sink)
+		assert.True(t, ok, "the request-level debug switch is effective on its own (13-obs §5.3)")
+	})
+
+	t.Run("V1GateClosed_NoLogCalls", func(t *testing.T) {
+		srv := newTestServer(t, okHandler)
+		sink := &dbgLogSink{} // enabledFn nil: Enabled returns false at every level
+		c := dbgNewClient(t, srv, sink)
+		c.SetDebug(true)
+
+		resp, err := c.R().EnableCurlOutput().Get("/t178-off")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		// 13-obs §2.4 (task-card T-178 option 1): with the V(1) gate closed
+		// the request MUST NOT produce any log call — no summary, no curl
+		// artifact, nothing at Error either — while the gate itself MUST
+		// have been consulted (the Enabled() check is the precondition of
+		// the level-check-first rule).
+		info, errs, enabled := sink.counts()
+		assert.Equal(t, 0, info, "zero Info calls when the level gate is closed")
+		assert.Equal(t, 0, errs, "zero Error calls on a successful debug request")
+		assert.Greater(t, enabled, 0, "the Enabled() gate MUST be consulted before emitting (§2.4)")
+	})
+}

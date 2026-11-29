@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -218,4 +219,120 @@ func TestClient_BodyLimit_ResponseExceed(t *testing.T) {
 	// Truncation actually happened (100 bytes sent, only the limit buffered).
 	assert.Len(t, resp.Bytes(), 10)
 	assert.Len(t, resp.String(), 10)
+}
+
+// ---------------------------------------------------------------------------
+// M3-G coverage wave (cov* prefix): zero-coverage Client setters and
+// convenience verbs. Assertion SSOT: 11-api §2.2 (setter semantics, A7
+// setters never validate) and §2.6 (shorthand verbs).
+// ---------------------------------------------------------------------------
+
+// TestCovClient_SetHeaders covers client.go SetHeaders including both
+// lazy-init arms: the header map is created on first use and each given key
+// replaces its previous value (merge semantics match SetHeader, 11-api §2.2).
+func TestCovClient_SetHeaders(t *testing.T) {
+	c := New()
+	assert.Nil(t, c.headers, "New() leaves the header map lazily uninitialized (12-perf §2.1)")
+
+	ret := c.SetHeaders(map[string]string{"X-Cov-A": "1"})
+	assert.Same(t, c, ret, "SetHeaders MUST return the receiver for chaining")
+	assert.Equal(t, "1", c.headers.Get("X-Cov-A"))
+
+	// Second call on the initialized map: same-key replace + new-key insert.
+	c.SetHeaders(map[string]string{"X-Cov-A": "2", "X-Cov-B": "3"})
+	assert.Equal(t, "2", c.headers.Get("X-Cov-A"), "SetHeaders MUST replace the value of an existing key")
+	assert.Equal(t, "3", c.headers.Get("X-Cov-B"))
+}
+
+// TestCovClient_SetQueryParams covers client.go SetQueryParams including the
+// lazy-init arm: the url.Values map is created on first use and each key
+// replaces its previous value (11-api §2.2, 12-perf §2.1).
+func TestCovClient_SetQueryParams(t *testing.T) {
+	c := New()
+	assert.Nil(t, c.queryParams)
+
+	ret := c.SetQueryParams(map[string]string{"cov_a": "1"})
+	assert.Same(t, c, ret, "SetQueryParams MUST return the receiver for chaining")
+	assert.Equal(t, "1", c.queryParams.Get("cov_a"))
+
+	c.SetQueryParams(map[string]string{"cov_a": "2", "cov_b": "3"})
+	assert.Equal(t, "2", c.queryParams.Get("cov_a"), "an existing key MUST be replaced")
+	assert.Equal(t, "3", c.queryParams.Get("cov_b"))
+}
+
+// TestCovClient_SetCookies covers client.go SetCookies: multiple default
+// cookies are appended to the client-level slice (11-api §2.2) and stack
+// with the single-cookie setter.
+func TestCovClient_SetCookies(t *testing.T) {
+	c := New()
+	ck1 := &http.Cookie{Name: "cov_a", Value: "1"}
+	ck2 := &http.Cookie{Name: "cov_b", Value: "2"}
+
+	ret := c.SetCookies([]*http.Cookie{ck1, ck2})
+	assert.Same(t, c, ret, "SetCookies MUST return the receiver for chaining")
+	assert.Equal(t, []*http.Cookie{ck1, ck2}, c.cookies)
+
+	ck3 := &http.Cookie{Name: "cov_c", Value: "3"}
+	c.SetCookie(ck3)
+	assert.Equal(t, []*http.Cookie{ck1, ck2, ck3}, c.cookies, "SetCookies and SetCookie MUST stack")
+}
+
+// TestCovClient_SetSlowHookThreshold covers client.go SetSlowHookThreshold:
+// the value is stored as-is (A7: the setter never validates) and the call is
+// chainable (11-api §2.2 behavior escape switch; 12-perf §4.3 timing cost).
+func TestCovClient_SetSlowHookThreshold(t *testing.T) {
+	c := New()
+	ret := c.SetSlowHookThreshold(250 * time.Millisecond)
+	assert.Same(t, c, ret)
+	assert.Equal(t, 250*time.Millisecond, c.slowHookThreshold)
+}
+
+// TestCovClient_ComposeWaitTimeBackoff_MaxWaitOnly covers the missing arm of
+// client.go composeWaitTimeBackoff: setting retryMaxWaitTime ALONE (while
+// retryWaitTime is still zero) MUST select the defaultRetryWaitTime lower
+// bound and install a working jitter backoff capped by the configured max.
+func TestCovClient_ComposeWaitTimeBackoff_MaxWaitOnly(t *testing.T) {
+	c := New()
+	c.SetRetryMaxWaitTime(20 * time.Millisecond)
+	require.NotNil(t, c.backoffFunc, "the wait setter MUST install the composed backoff")
+
+	d := c.backoffFunc(1, nil, nil)
+	assert.GreaterOrEqual(t, d, time.Duration(0))
+	assert.LessOrEqual(t, d, 20*time.Millisecond,
+		"the composed wait MUST respect the configured retryMaxWaitTime cap")
+}
+
+// TestCovClient_ConvenienceVerbs covers the client.go shorthand verbs
+// Put/Patch/Delete/Head/Options: each MUST dispatch its HTTP method over the
+// wire (11-api §2.6). The server records the observed method per call —
+// HEAD is included even though its response carries no body.
+func TestCovClient_ConvenienceVerbs(t *testing.T) {
+	var gotMethod atomic.Pointer[string]
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		m := r.Method
+		gotMethod.Store(&m)
+		w.WriteHeader(http.StatusOK)
+	})
+	c := newTestClient(t, srv)
+	t.Cleanup(releaseDefaultIdleConns)
+
+	verbs := []struct {
+		method string
+		call   func(string) (*Response, error)
+	}{
+		{http.MethodPut, c.Put},
+		{http.MethodPatch, c.Patch},
+		{http.MethodDelete, c.Delete},
+		{http.MethodHead, c.Head},
+		{http.MethodOptions, c.Options},
+	}
+	for _, v := range verbs {
+		resp, err := v.call("/cov-verb")
+		require.NoError(t, err, "the %s shorthand MUST succeed", v.method)
+		require.NotNil(t, resp)
+		assert.Equal(t, http.StatusOK, resp.StatusCode(), "%s shorthand", v.method)
+		require.NotNil(t, gotMethod.Load(), "%s shorthand MUST reach the server", v.method)
+		assert.Equal(t, v.method, *gotMethod.Load(),
+			"the wire method MUST match the shorthand (11-api §2.6)")
+	}
 }

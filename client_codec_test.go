@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,4 +125,53 @@ func TestCodec_OverrideBuiltin_JSON(t *testing.T) {
 	require.True(t, resp.IsSuccess())
 	require.Equal(t, int32(1), calls.Load(), "custom encoder must override the built-in one")
 	require.Equal(t, customOut, gotBody.Load(), "server must receive the custom bytes, not built-in JSON output")
+}
+
+// ---------------------------------------------------------------------------
+// M3-G coverage wave (cov* prefix): the frozen post-Build no-op arm of the
+// codec registration setters (hook spec §6.1.3 v1 convention, D-27).
+// ---------------------------------------------------------------------------
+
+// covMarkerEncoder is a distinctively typed Encoder proving that a post-Build
+// registration never replaced an existing registry entry.
+type covMarkerEncoder struct{}
+
+// Encode implements Encoder; it MUST never run in these tests.
+func (covMarkerEncoder) Encode(io.Writer, any) error {
+	return io.ErrClosedPipe
+}
+
+// covMarkerDecoder is the Decoder counterpart of covMarkerEncoder.
+type covMarkerDecoder struct{}
+
+// Decode implements Decoder; it MUST never run in these tests.
+func (covMarkerDecoder) Decode(io.Reader, any) error {
+	return io.ErrClosedPipe
+}
+
+// TestCovCodec_SetEncoderDecoder_AfterBuild_NoOp covers client_codec.go
+// SetEncoder/SetDecoder frozen no-op branches (A5: the registry is read-only
+// at runtime; D-27: a late registration is silently ignored and records NO
+// c.err — the §6.1.3 exception channel routes only HK-007).
+func TestCovCodec_SetEncoderDecoder_AfterBuild_NoOp(t *testing.T) {
+	c := New()
+	require.NoError(t, c.Build())
+
+	assert.Same(t, c, c.SetEncoder("application/xml", covMarkerEncoder{}),
+		"SetEncoder MUST keep chaining after Build")
+	assert.Same(t, c, c.SetDecoder("application/xml", covMarkerDecoder{}),
+		"SetDecoder MUST keep chaining after Build")
+	assert.NotContains(t, c.encoders, "application/xml",
+		"post-Build registration MUST NOT add a new key")
+	assert.NotContains(t, c.decoders, "application/xml")
+
+	// Even the existing built-in key is untouchable after the freeze.
+	c.SetEncoder("application/json", covMarkerEncoder{})
+	c.SetDecoder("application/json", covMarkerDecoder{})
+	_, encReplaced := c.encoders["application/json"].(covMarkerEncoder)
+	_, decReplaced := c.decoders["application/json"].(covMarkerDecoder)
+	assert.False(t, encReplaced, "the frozen registry MUST NOT replace the built-in JSON encoder")
+	assert.False(t, decReplaced, "the frozen registry MUST NOT replace the built-in JSON decoder")
+
+	assert.NoError(t, c.Build(), "the codec no-op MUST NOT record a deferred error (D-27)")
 }

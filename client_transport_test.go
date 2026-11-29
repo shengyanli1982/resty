@@ -436,3 +436,25 @@ func TestConcurrency_SharedRequestBuilder_DocumentedProhibition(t *testing.T) {
 	assert.Contains(t, string(execSrc), "single-use",
 		"the Execute GoDoc MUST document the single-use contract (T-88 documented branch)")
 }
+
+// TestCovTransport_SetTLSClientConfig_ExistingTransport covers the missing
+// switch arm of client_transport.go SetTLSClientConfig (case
+// *http.Transport): when the client already dispatches through an
+// *http.Transport, cfg lands directly on it — no clone, no replacement of
+// the transport object, and no other field is touched (11-api §2.2 F20,
+// T-168). No wire request is issued, so no connection cleanup is needed.
+func TestCovTransport_SetTLSClientConfig_ExistingTransport(t *testing.T) {
+	c := New()
+	first := &tls.Config{MinVersion: tls.VersionTLS12}
+	c.SetTLSClientConfig(first) // case nil: installs a DefaultTransport clone
+	tr, ok := c.httpClient.Transport.(*http.Transport)
+	require.True(t, ok, "the nil arm MUST install an *http.Transport clone")
+	assert.Same(t, first, tr.TLSClientConfig)
+
+	second := &tls.Config{MinVersion: tls.VersionTLS13}
+	assert.Same(t, c, c.SetTLSClientConfig(second), "the setter MUST keep chaining")
+	assert.Same(t, tr, c.httpClient.Transport,
+		"the existing *http.Transport MUST be kept — no re-clone (case *http.Transport)")
+	assert.Same(t, second, tr.TLSClientConfig,
+		"cfg MUST be passed through onto the existing transport (11-api §2.2)")
+}
