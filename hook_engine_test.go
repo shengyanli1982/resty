@@ -1030,3 +1030,237 @@ func TestResponseBody_DoubleClose_Safe(t *testing.T) {
 	assert.Equal(t, got[0], got[1],
 		"the connection state stayed consistent: the second request reused the healthy keep-alive connection")
 }
+
+// TestPipelineShortCircuit_RequestBuilt_ClientSegment is the M2-G gate
+// addition for hook_engine.go dispatchRawRequestHooks segment 1 (hook spec
+// §5.1.2 step 9, §4.3.3): a CLIENT-level HK-010 hook returning an error MUST
+// short-circuit the chain exactly like its request-level counterpart (T-60)
+// — the remaining client hooks and the whole request segment are skipped,
+// the wire-finalized request is NOT sent, the error is wrapped as
+// *HookError{HookID:"HK-010", Level:"client"}, HK-003 fires exactly once
+// with a nil resp, and the engine's post-build short-circuit duty closes the
+// already-built httpReq.Body (§5.4.3, 12-perf §3.1 exit-path table).
+func TestPipelineShortCircuit_RequestBuilt_ClientSegment(t *testing.T) {
+	var hits atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	errBoom := errors.New("hk010-client-boom")
+	var hr hookRecorder
+	thirdRan := false
+	requestRan := false
+	errorCalls := 0
+	var onErrorResp *Response
+	c := newTestClient(t, srv)
+	c.OnRequestBuilt(func(context.Context, *http.Request) error {
+		hr.record(HookIDOnRequestBuilt, "client", 0)
+		return nil
+	})
+	c.OnRequestBuilt(func(context.Context, *http.Request) error {
+		hr.record(HookIDOnRequestBuilt, "client", 1)
+		return errBoom
+	})
+	c.OnRequestBuilt(func(context.Context, *http.Request) error {
+		thirdRan = true
+		hr.record(HookIDOnRequestBuilt, "client", 2)
+		return nil
+	})
+	c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+		hr.record(HookIDOnAfterResponse, "client", 0)
+		return nil
+	})
+	c.OnError(func(_ context.Context, _ *Request, resp *Response, _ error) {
+		errorCalls++
+		onErrorResp = resp
+		hr.record(HookIDOnError, "client", 0)
+	})
+	t.Cleanup(hook9ReleaseIdleConns)
+
+	// Streaming body: httpReq.Body IS the tracked closer, so the engine's
+	// post-build short-circuit close duty (§5.4.3) is observable end to end.
+	trc := &trackingReadCloser{Reader: strings.NewReader("hk010-client-payload")}
+	r := c.R()
+	r.OnRequestBuilt(func(context.Context, *http.Request) error {
+		requestRan = true
+		hr.record(HookIDOnRequestBuilt, "request", 0)
+		return nil
+	})
+	_, err := r.SetBodyStream(trc).Post("/")
+	require.Error(t, err)
+
+	var hookErr *HookError
+	require.True(t, errors.As(err, &hookErr), "the short-circuit error MUST be a *HookError")
+	assert.Equal(t, "HK-010", hookErr.HookID)
+	assert.Equal(t, "OnRequestBuilt", hookErr.HookName, "§7.3: HookName is the human-readable name")
+	assert.Equal(t, 1, hookErr.Index, "client-segment index (no clientLen offset)")
+	assert.Equal(t, "client", hookErr.Level)
+	assert.False(t, hookErr.Panicked)
+	assert.ErrorIs(t, err, errBoom, "Unwrap keeps the original error reachable (T-33)")
+
+	assert.False(t, thirdRan, "HK-010 client[2] MUST NOT execute after the short-circuit")
+	assert.False(t, requestRan, "the request segment MUST NOT execute after a client-segment error")
+	assert.Equal(t, int32(0), hits.Load(), "the wire-finalized request MUST NOT be sent (§4.3.3)")
+	assert.Equal(t, 1, errorCalls, "HK-003 fires exactly once")
+	assert.Nil(t, onErrorResp, "§4.3.2 nil-arg matrix: no HTTP response was received → HK-003 resp is nil")
+	assert.True(t, trc.closed.Load(), "the built httpReq.Body MUST be closed on the HK-010 short-circuit (§5.4.3)")
+	assert.Equal(t, int32(1), trc.closeCount.Load(), "closed exactly once by the engine")
+	assert.Equal(t, []string{
+		"HK-010/client/0",
+		"HK-010/client/1",
+		"HK-003/client/0",
+	}, hr.order(), "HK-002 never fires; HK-003 fires once on the final failure exit")
+}
+
+// TestPipelineShortCircuit_AfterResponse_ForwardOrder is the M2-G gate
+// addition for hook_engine.go dispatchResponseHooks under
+// SetReverseResponseHooks(false) (hook spec §6.4.2a escape switch, §4.3.3):
+// the forward order Client→Request MUST preserve the pipeline short-circuit
+// semantics — a client-segment error skips the whole request segment, a
+// request-segment error propagates with the logical global Index (clientLen
+// + requestIdx, T-60), and HK-003 always observes the non-nil resp (T-05).
+func TestPipelineShortCircuit_AfterResponse_ForwardOrder(t *testing.T) {
+	newSrv := func(t *testing.T, hits *atomic.Int32) *httptest.Server {
+		return newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+	}
+
+	t.Run("client segment error skips the request segment", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newSrv(t, &hits)
+		errBoom := errors.New("hk002-forward-client-boom")
+		var hr hookRecorder
+		errorCalls := 0
+		var onErrorResp *Response
+		c := newTestClient(t, srv)
+		c.SetReverseResponseHooks(false)
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "client", 0)
+			return nil
+		})
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "client", 1)
+			return errBoom
+		})
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "client", 2)
+			return nil
+		})
+		c.OnError(func(_ context.Context, _ *Request, resp *Response, _ error) {
+			errorCalls++
+			onErrorResp = resp
+			hr.record(HookIDOnError, "client", 0)
+		})
+		t.Cleanup(hook9ReleaseIdleConns)
+
+		r := c.R()
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "request", 0)
+			return nil
+		})
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "request", 1)
+			return nil
+		})
+		_, err := r.Get("/")
+		require.Error(t, err)
+
+		var hookErr *HookError
+		require.True(t, errors.As(err, &hookErr))
+		assert.Equal(t, "HK-002", hookErr.HookID)
+		assert.Equal(t, "OnAfterResponse", hookErr.HookName, "§7.3: HookName is the human-readable name")
+		assert.Equal(t, 1, hookErr.Index)
+		assert.Equal(t, "client", hookErr.Level)
+		assert.False(t, hookErr.Panicked)
+		assert.ErrorIs(t, err, errBoom)
+
+		assert.Equal(t, int32(1), hits.Load(), "the request itself was sent and answered")
+		assert.Equal(t, []string{
+			"HK-002/client/0",
+			"HK-002/client/1",
+			"HK-003/client/0",
+		}, hr.order(), "forward mode: client[2] and the whole request segment are skipped (§6.4.2a, §4.3.3)")
+		assert.Equal(t, 1, errorCalls, "HK-003 fires exactly once")
+		assert.NotNil(t, onErrorResp, "T-05: HK-002 short-circuit passes the actual resp to HK-003")
+	})
+
+	t.Run("request segment error propagates with the global index", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newSrv(t, &hits)
+		errBoom := errors.New("hk002-forward-request-boom")
+		var hr hookRecorder
+		errorCalls := 0
+		var onErrorResp *Response
+		c := newTestClient(t, srv)
+		c.SetReverseResponseHooks(false)
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "client", 0)
+			return nil
+		})
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "client", 1)
+			return nil
+		})
+		c.OnError(func(_ context.Context, _ *Request, resp *Response, _ error) {
+			errorCalls++
+			onErrorResp = resp
+			hr.record(HookIDOnError, "client", 0)
+		})
+		t.Cleanup(hook9ReleaseIdleConns)
+
+		r := c.R()
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "request", 0)
+			return errBoom // logical global index = clientLen(2) + 0
+		})
+		r.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hr.record(HookIDOnAfterResponse, "request", 1)
+			return nil
+		})
+		_, err := r.Get("/")
+		require.Error(t, err)
+
+		var hookErr *HookError
+		require.True(t, errors.As(err, &hookErr))
+		assert.Equal(t, "HK-002", hookErr.HookID)
+		assert.Equal(t, 2, hookErr.Index, "clientLen(2) + requestIdx(0) == logical global index 2 (T-60)")
+		assert.Equal(t, "request", hookErr.Level)
+		assert.False(t, hookErr.Panicked)
+		assert.ErrorIs(t, err, errBoom)
+
+		assert.Equal(t, int32(1), hits.Load())
+		assert.Equal(t, []string{
+			"HK-002/client/0",
+			"HK-002/client/1",
+			"HK-002/request/0",
+			"HK-003/client/0",
+		}, hr.order(), "forward mode: both client hooks run, request[1] is skipped after the error")
+		assert.Equal(t, 1, errorCalls, "HK-003 fires exactly once")
+		assert.NotNil(t, onErrorResp, "T-05: HK-003 observes the non-nil resp")
+	})
+}
+
+// TestHookNameForID is the M2-G gate addition for the hookNameForID cold-path
+// lookup (11-api §7.3: HookError.HookName carries the human-readable name,
+// e.g. "OnBeforeRequest"): every pipeline hook point maps to its registered
+// name — including OnAfterDecode, which no *HookError ever carries because
+// HK-011 is void — and an unknown ID falls back to the ID itself so HookName
+// is never empty (hook_engine.go hookNameForID GoDoc).
+func TestHookNameForID(t *testing.T) {
+	tests := []struct {
+		hookID string
+		want   string
+	}{
+		{HookIDOnBeforeRequest, "OnBeforeRequest"},
+		{HookIDOnAfterResponse, "OnAfterResponse"},
+		{HookIDOnRequestBuilt, "OnRequestBuilt"},
+		{HookIDOnAfterDecode, "OnAfterDecode"},
+		{"HK-999", "HK-999"}, // unknown ID → the ID itself (never empty)
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, hookNameForID(tt.hookID), "hookNameForID(%q)", tt.hookID)
+	}
+}

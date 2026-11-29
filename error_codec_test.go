@@ -290,18 +290,31 @@ func TestCodec_DecoderPanic_Recovery(t *testing.T) {
 // concurrently — the registries are runtime read-only, so `go test -race`
 // MUST report no race and every request MUST produce an isolated, correct
 // result.
+//
+// The in-flight semaphore (≤64) is Windows environment hardening against
+// listener-backlog flakes, following the T-85 fix pattern in
+// client_transport_test.go: 500 simultaneous dials overflow the httptest
+// listener backlog (~200 on Windows), which surfaced as "connectex: No
+// connection could be made..." in non-race runs — an environment flake, not
+// a library defect. All 500 goroutines still run concurrently against the
+// one shared Client; only the dial rate is capped. Every assertion below is
+// unchanged.
 func TestCodec_ConcurrentReadSafety(t *testing.T) {
 	srv := newTestServer(t, echoHandler(t))
 	c := newTestClient(t, srv)
 	errcReleaseIdleConns(t)
 
 	const goroutines = 500
+	const maxInFlight = 64
+	sem := make(chan struct{}, maxInFlight)
 	var wg sync.WaitGroup
 	errs := make([]error, goroutines) // one slot per goroutine: no shared writes
 	wg.Add(goroutines)
 	for i := range goroutines {
 		go func() {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			var out map[string]any
 			resp, err := c.R().
 				SetBody(map[string]int{"g": i}). // encode path (registry read)

@@ -818,3 +818,139 @@ func TestHeaderMerge_RequestOverridesClient(t *testing.T) {
 	assert.Equal(t, []string{"2"}, gotHeaders.Values("X-B"),
 		"§6.3.4: merge, not replace — the untouched client default survives")
 }
+
+// TestBeforeRequest_SetBodyReplacement_Reencoded is the M2-G gate addition
+// for the middleware.go post-HK-001 re-encode loop (hook spec §5.1.2 step 7
+// "若 Body/ContentType 被替换 → 回到 6 重新编码" + §5.3 request body limit,
+// T-100 family): when an HK-001 hook replaces the body with a NON-nil raw
+// object via req.SetBody, the engine MUST re-encode it before the build, the
+// re-encoded bytes MUST re-enter the requestBodyLimit check, and a failing
+// re-encode MUST short-circuit as *CodecError — in every case the wire bytes
+// are the NEW object's encoding, never the stale first-pass buffer.
+func TestBeforeRequest_SetBodyReplacement_Reencoded(t *testing.T) {
+	t.Run("replacement reaches the wire re-encoded", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotBody []byte
+		var gotContentType string
+		var hits atomic.Int32
+		srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			gotBody = body
+			gotContentType = r.Header.Get("Content-Type")
+			mu.Unlock()
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		c := newTestClient(t, srv)
+		c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+			// §3.2.1 mutation: replace the body with a new encodable object.
+			req.SetBody(map[string]int{"replaced": 2})
+			return nil
+		})
+		t.Cleanup(hcReleaseIdleConns)
+
+		resp, err := c.R().SetBody(map[string]int{"original": 1}).Post("/")
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, int32(1), hits.Load())
+
+		mu.Lock()
+		defer mu.Unlock()
+		// The built-in JSON encoder is a json.Encoder, whose Encode appends a
+		// newline to the wire bytes — compare with the suffix trimmed.
+		assert.Equal(t, `{"replaced":2}`, strings.TrimSpace(string(gotBody)),
+			"§5.1.2 step 7: the wire bytes MUST be the NEW object's encoding, never the stale first-pass buffer")
+		assert.NotContains(t, string(gotBody), "original",
+			"the first-pass encoding of the replaced body MUST NOT leak to the wire")
+		assert.Equal(t, "application/json", gotContentType,
+			"the re-encode pass resolves and persists the default Content-Type (§5.1.2 step 6)")
+	})
+
+	t.Run("replacement exceeding the limit short-circuits", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		errorCalls := 0
+		var onErrorResp *Response
+		var hk002Calls atomic.Int32
+		c := newTestClient(t, srv)
+		c.SetRequestBodyLimit(10)
+		c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+			// Replaces the 2-byte raw body with an object whose JSON
+			// encoding is 33 bytes — over the limit only AFTER re-encode.
+			req.SetBody(map[string]string{"payload": strings.Repeat("x", 20)})
+			return nil
+		})
+		c.OnAfterResponse(func(context.Context, *Request, *Response) error {
+			hk002Calls.Add(1)
+			return nil
+		})
+		c.OnError(func(_ context.Context, _ *Request, resp *Response, _ error) {
+			errorCalls++
+			onErrorResp = resp
+		})
+		t.Cleanup(hcReleaseIdleConns)
+
+		// Raw string body (2 bytes) passes the FIRST limit check; only the
+		// post-HK-001 re-check (§5.3, T-100) can catch the replacement.
+		resp, err := c.R().SetBody("ab").Post("/")
+		require.Error(t, err, "§5.3: the re-encoded replacement MUST re-enter the body limit check")
+		assert.Contains(t, err.Error(), "exceeds limit 10")
+
+		var hookErr *HookError
+		assert.False(t, errors.As(err, &hookErr),
+			"the limit error is engine-level: HK-001 returned nil, so no *HookError wrap")
+
+		require.NotNil(t, resp, "contract C-01: a placeholder Response accompanies the error")
+		assert.Nil(t, resp.RawResponse(), "nothing was ever sent")
+		assert.Equal(t, int32(0), hits.Load(), "the request MUST NOT reach the server")
+		assert.Equal(t, int32(0), hk002Calls.Load(), "HK-002 never fires on a pre-send short-circuit")
+		assert.Equal(t, 1, errorCalls, "HK-003 fires exactly once on the final failure exit")
+		assert.Nil(t, onErrorResp, "§4.3.2 nil-arg matrix: no HTTP response was received → HK-003 resp is nil")
+	})
+
+	t.Run("failing re-encode short-circuits with CodecError", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		errEncodeBoom := errors.New("t100g-encode-boom")
+		c := newTestClient(t, srv)
+		c.SetEncoder("application/x-t100g", EncoderFunc(func(io.Writer, any) error {
+			return errEncodeBoom
+		}))
+		c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+			// §5.1.2 step 7 also routes a ContentType replacement back through
+			// the encode stage: both the header and a raw object body are set,
+			// so the re-encode MUST pick the failing hook-registered encoder.
+			req.SetHeader("Content-Type", "application/x-t100g")
+			req.SetBody(map[string]int{"n": 1})
+			return nil
+		})
+		errorCalls := 0
+		c.OnError(func(context.Context, *Request, *Response, error) { errorCalls++ })
+		t.Cleanup(hcReleaseIdleConns)
+
+		resp, err := c.R().Post("/")
+		require.Error(t, err, "the re-encode failure MUST short-circuit the attempt")
+
+		var codecErr *CodecError
+		require.True(t, errors.As(err, &codecErr), "§4.3.5: encode failures surface as *CodecError")
+		assert.Equal(t, "encode", codecErr.Op)
+		assert.False(t, codecErr.Panicked, "a returned error is not a panic")
+		assert.False(t, codecErr.NotFound, "the encoder was registered and found")
+		assert.ErrorIs(t, codecErr.Err, errEncodeBoom, "the raw encoder error stays reachable")
+
+		require.NotNil(t, resp)
+		assert.Nil(t, resp.RawResponse())
+		assert.Equal(t, int32(0), hits.Load(), "the request MUST NOT be sent")
+		assert.Equal(t, 1, errorCalls, "HK-003 fires exactly once")
+	})
+}
