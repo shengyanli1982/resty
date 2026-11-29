@@ -1,0 +1,176 @@
+package resty
+
+import (
+	"net/http"
+	"time"
+)
+
+// Response wraps an HTTP response and is immutable after construction (A4,
+// 11-api §1): all access goes through getters and the only post-construction
+// state change is closing the Body. The engine (middleware.go, task M1-09)
+// constructs Response values via newResponse; hooks and users receive a
+// read-only view so that one hook can never observe mutations by another.
+//
+// Every getter is nil-safe (A2, T-147): a nil *Response or a Response built
+// without an underlying *http.Response (engine-level failure) returns the
+// zero value of the return type instead of panicking, because getters are
+// commonly called on error paths where a panic would mask the real error.
+type Response struct {
+	request     *Request       // back-reference to the originating request
+	rawResponse *http.Response // underlying response (Body closed in buffered mode)
+	body        []byte         // buffered response bytes (nil in streaming mode)
+	receivedAt  time.Time      // moment the response headers were received
+	// M3-01: traceInfo TraceInfo value snapshot is added here together with
+	// the TraceInfo type and the TraceInfo() getter (10-arch §4.3, 11-api §4.4).
+	err error // engine-level error (not an HTTP status error)
+}
+
+// newResponse builds an immutable *Response. It is unexported and reserved
+// for the engine (middleware.go, task M1-09): users never construct a
+// Response directly.
+//
+// Contract per 10-arch §4.3/§7:
+//   - req is the originating *Request (reverse reference, may be nil only in
+//     degenerate error paths).
+//   - raw is the *http.Response from RoundTrip; nil when the round trip
+//     failed before a response was received.
+//   - body holds the buffered response bytes; it MUST be nil when the
+//     request runs in streaming mode (SetDoNotParseResponse(true)), where
+//     the engine neither buffers nor closes raw.Body.
+//   - receivedAt is stamped by the engine when the response is received; the
+//     caller passes it in so that buffering time is not counted.
+//   - err carries the engine-level error (non-HTTP failure); HTTP status
+//     errors are NOT stored here, they surface via IsError/StatusCode.
+//
+// The Response is heap-allocated per request and MUST NOT be pooled
+// (12-perf §4: user-held lifetime is unbounded).
+func newResponse(req *Request, raw *http.Response, body []byte, receivedAt time.Time, err error) *Response {
+	return &Response{
+		request:     req,
+		rawResponse: raw,
+		body:        body,
+		receivedAt:  receivedAt,
+		err:         err,
+	}
+}
+
+// StatusCode returns the HTTP status code (e.g. 200). It returns 0 when the
+// response or its underlying *http.Response is nil (A2).
+func (resp *Response) StatusCode() int {
+	if resp == nil || resp.rawResponse == nil {
+		return 0
+	}
+	return resp.rawResponse.StatusCode
+}
+
+// Status returns the HTTP status line text (e.g. "200 OK"). It returns ""
+// when the underlying *http.Response is nil (A2).
+func (resp *Response) Status() string {
+	if resp == nil || resp.rawResponse == nil {
+		return ""
+	}
+	return resp.rawResponse.Status
+}
+
+// Proto returns the response protocol (e.g. "HTTP/1.1"). It returns "" when
+// the underlying *http.Response is nil (A2).
+func (resp *Response) Proto() string {
+	if resp == nil || resp.rawResponse == nil {
+		return ""
+	}
+	return resp.rawResponse.Proto
+}
+
+// Header returns the response headers. The map is a read-only view owned by
+// the Response: callers MUST NOT modify it (A4). When the underlying
+// *http.Response or its Header is nil, a non-nil empty http.Header is
+// returned so that lookups are safe on error paths (11-api §4.1, T-147).
+func (resp *Response) Header() http.Header {
+	if resp == nil || resp.rawResponse == nil || resp.rawResponse.Header == nil {
+		return make(http.Header)
+	}
+	return resp.rawResponse.Header
+}
+
+// Cookies returns the parsed Set-Cookie headers of the response. It returns
+// nil when the underlying *http.Response is nil or sent no cookies (A2).
+func (resp *Response) Cookies() []*http.Cookie {
+	if resp == nil || resp.rawResponse == nil {
+		return nil
+	}
+	return resp.rawResponse.Cookies()
+}
+
+// IsSuccess reports whether the response status is 2xx (11-api §4.1, T-148).
+// A zero-value or nil Response returns false because status 0 is not 2xx
+// (T-147).
+func (resp *Response) IsSuccess() bool {
+	code := resp.StatusCode()
+	return code >= 200 && code <= 299
+}
+
+// IsError reports whether the response status is non-2xx (11-api §4.1: any
+// status outside 200-299, including 3xx redirects that were not followed;
+// T-149 pins 301/400/500 to true). A zero-value or nil Response returns
+// true because status 0 is non-2xx: on engine-level failures callers should
+// treat the response as erroneous.
+func (resp *Response) IsError() bool {
+	return !resp.IsSuccess()
+}
+
+// Request returns the *Request that produced this response (reverse
+// reference). It returns nil for a nil Response or when the engine built the
+// Response without a request context (A2).
+func (resp *Response) Request() *Request {
+	if resp == nil {
+		return nil
+	}
+	return resp.request
+}
+
+// RawResponse returns the underlying *http.Response for advanced inspection
+// (e.g. TLS state, connection metadata). The value is read-only (A4):
+// callers MUST NOT modify it and MUST NOT close or read its Body directly —
+// Body lifecycle belongs to the engine in buffered mode and to the user via
+// RawBody in streaming mode. It returns nil when no response was received
+// (A2).
+func (resp *Response) RawResponse() *http.Response {
+	if resp == nil {
+		return nil
+	}
+	return resp.rawResponse
+}
+
+// ReceivedAt returns the moment the response was received by the engine.
+// It returns the zero time.Time for a nil Response (A2).
+func (resp *Response) ReceivedAt() time.Time {
+	if resp == nil {
+		return time.Time{}
+	}
+	return resp.receivedAt
+}
+
+// Result returns the decoded value of the object injected via
+// (*Request).SetResult: the actual dynamic type is the pointer the user
+// passed to SetResult, filled in place by the response decoder (11-api §4.3).
+// It returns nil when SetResult was never called, when the request ran in
+// streaming mode (no decoding), or when decoding failed (the engine resets
+// the slot). Result is nil-safe (A2).
+func (resp *Response) Result() any {
+	if resp == nil || resp.request == nil {
+		return nil
+	}
+	return resp.request.result
+}
+
+// Error returns the decoded value of the object injected via
+// (*Request).SetError, filled in place by the decoder for non-2xx responses
+// (11-api §4.3). It returns nil when SetError was never called, when the
+// response is not an error, when the request ran in streaming mode, or when
+// decoding failed. Error is nil-safe (A2).
+func (resp *Response) Error() any {
+	if resp == nil || resp.request == nil {
+		return nil
+	}
+	return resp.request.error_
+}

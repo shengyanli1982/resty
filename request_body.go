@@ -1,0 +1,111 @@
+package resty
+
+import (
+	"io"
+	"net/http"
+	"net/url"
+)
+
+// SetBody sets the request body, inferring the handling strategy from the
+// dynamic type of v (11-api-design.md §3.2):
+//
+//   - io.Reader: streaming body, non-replayable; identical semantics to
+//     SetBodyStream (the engine disables retries for this request).
+//   - []byte / string: raw bytes passed through verbatim; no Codec lookup
+//     and no automatic Content-Type (14-testing T-104/T-105).
+//   - any other type (struct / map / ...): stored as-is; the engine
+//     middleware routes it to the Encoder registered for the request
+//     Content-Type at execution time, defaulting to application/json
+//     (14-testing T-103). This method never encodes.
+//
+// SetBody replaces any previously configured body representation, so the
+// last call always wins. Like all setters it returns the receiver for
+// chaining and never fails; validation is deferred to Execute/Build
+// (roadmap §9.17).
+func (r *Request) SetBody(v any) *Request {
+	switch b := v.(type) {
+	case io.Reader:
+		return r.SetBodyStream(b)
+	case []byte:
+		r.body, r.bodyStream, r.isBodyStream = nil, nil, false
+		r.bodyBytes = b
+	case string:
+		r.body, r.bodyStream, r.isBodyStream = nil, nil, false
+		r.bodyBytes = []byte(b)
+	default:
+		r.bodyBytes, r.bodyStream, r.isBodyStream = nil, nil, false
+		r.body = v
+	}
+	return r
+}
+
+// SetJSONBody stores v as the request body and marks the request as JSON so
+// the engine routes v to the JSON Encoder at execution time
+// (11-api-design.md §3.2). The actual encoding happens in the middleware,
+// not here; v is never type-inferred, so even []byte or string values are
+// JSON-encoded (the "force application/json" semantics).
+//
+// The Content-Type header is set to application/json only when the user has
+// not set one explicitly; an explicit Content-Type always wins. The header
+// map is lazily initialized on first use (roadmap §9.2).
+func (r *Request) SetJSONBody(v any) *Request {
+	r.bodyBytes, r.bodyStream, r.isBodyStream = nil, nil, false
+	r.body = v
+
+	if r.header == nil {
+		r.header = make(http.Header, 4)
+	}
+	if r.header.Get("Content-Type") == "" {
+		r.header.Set("Content-Type", "application/json")
+	}
+	return r
+}
+
+// SetFormData encodes data as application/x-www-form-urlencoded and stores
+// the result as the request body (11-api-design.md §3.2, 14-testing T-107).
+//
+// The form path is a dedicated route that bypasses the Codec registry
+// entirely (roadmap §9.16: built-in codecs are JSON-only), so the encoding
+// happens immediately, in this method. Keys are sorted by url.Values.Encode,
+// which makes the encoded body deterministic across retry replays.
+func (r *Request) SetFormData(data map[string]string) *Request {
+	values := make(url.Values, len(data))
+	for k, v := range data {
+		values.Set(k, v)
+	}
+	return r.SetFormDataFromValues(values)
+}
+
+// SetFormDataFromValues encodes data as application/x-www-form-urlencoded
+// and stores the result as the request body (11-api-design.md §3.2). Like
+// SetFormData it bypasses the Codec registry (roadmap §9.16) and supports
+// multi-value keys.
+//
+// Because bodyBytes are unconditionally urlencoded, the Content-Type header
+// is set unconditionally as well so that the declared type always matches
+// the actual body encoding. The header map is lazily initialized on first
+// use (roadmap §9.2).
+func (r *Request) SetFormDataFromValues(data url.Values) *Request {
+	r.body, r.bodyStream, r.isBodyStream = nil, nil, false
+	r.bodyBytes = []byte(data.Encode())
+
+	if r.header == nil {
+		r.header = make(http.Header, 4)
+	}
+	r.header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return r
+}
+
+// SetBodyStream sets a streaming, non-replayable request body
+// (11-api-design.md §3.2). The engine sends the stream as-is without
+// buffering and cannot replay it, so retries are disabled for this request:
+// when a positive retry count is configured, execution short-circuits with
+// ErrBodyStreamNoRetry instead of silently sending an empty body. The
+// short-circuit check is wired into the retry engine in M2 (task M2-07);
+// this method only records the stream.
+func (r *Request) SetBodyStream(reader io.Reader) *Request {
+	r.body, r.bodyBytes = nil, nil
+	r.bodyStream = reader
+	r.isBodyStream = true
+	return r
+}
