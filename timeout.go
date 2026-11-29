@@ -63,7 +63,7 @@ func withAttemptTimeout(ctx context.Context, c *Client, r *Request) (context.Con
 // M1 delivers the constructor per contract C-03; its only caller is the
 // retry engine (retry.go, M2-07), which wraps the backoff sleep so that
 // context cancellation also aborts the wait immediately (T-68/T-159).
-func withRetryTimeout(ctx context.Context, c *Client) (context.Context, context.CancelFunc) {
+func withRetryTimeout(ctx context.Context, c *Client) (context.Context, context.CancelFunc) { //nolint:unused // wired in M2-07 (retry.go backoff wait cap, T-159)
 	if c.retryTimeout <= 0 {
 		return ctx, noopCancel
 	}

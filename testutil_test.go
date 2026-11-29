@@ -31,7 +31,7 @@ func newTestServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 
 // newTestTLSServer creates a TLS test server wrapping handler.
 // The server is closed automatically via t.Cleanup.
-func newTestTLSServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+func newTestTLSServer(t *testing.T, handler http.HandlerFunc) *httptest.Server { //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84; TLS cert fault T-81)
 	t.Helper()
 	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
@@ -56,12 +56,12 @@ func echoHandler(t *testing.T) http.HandlerFunc {
 // faultFunc programs a single call of a faultServer. Returning handled=true
 // means the fault has fully produced the response; returning false falls
 // through to the default 200 OK.
-type faultFunc func(w http.ResponseWriter, r *http.Request) (handled bool)
+type faultFunc func(w http.ResponseWriter, r *http.Request) (handled bool) //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84)
 
 // faultServer is a test server with programmable per-call fault injection
 // (14-testing §4.2): call n is served by faults[n] when present; any later
 // call returns 200 OK.
-type faultServer struct {
+type faultServer struct { //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84)
 	*httptest.Server
 	mu      sync.Mutex
 	faults  []faultFunc
@@ -70,7 +70,7 @@ type faultServer struct {
 
 // newFaultServer creates a fault-injection test server that applies the
 // given faults in call order. The server is closed via t.Cleanup.
-func newFaultServer(t *testing.T, faults ...faultFunc) *faultServer {
+func newFaultServer(t *testing.T, faults ...faultFunc) *faultServer { //nolint:unused // consumed by M2 fault-injection tests (M2-14, T-79~T-84)
 	fs := &faultServer{faults: faults}
 	fs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fs.mu.Lock()

@@ -71,3 +71,36 @@ func TestCodec_NotFound_DecoderShortCircuit(t *testing.T) {
 	require.False(t, ce.Panicked)
 	require.ErrorIs(t, ce, ErrCodecNotFound, "Err field must wrap the ErrCodecNotFound sentinel")
 }
+
+// TestCodec_EncoderLookup_UnparsableContentType covers the parse-failure
+// branch of lookupEncoder (11-api §6 C1/C3): a Content-Type that is not a
+// syntactically valid media type — including the empty string — must
+// short-circuit with *CodecError{Op:"encode", NotFound:true} whose ContentType
+// carries the raw input as debugging context (codecKey ok==false contract;
+// mirrors the decoder-side normalization rules T-122~T-125).
+func TestCodec_EncoderLookup_UnparsableContentType(t *testing.T) {
+	c := New()
+
+	tests := []struct {
+		name        string
+		contentType string
+	}{
+		{name: "empty", contentType: ""},
+		{name: "unterminated quoted param", contentType: `application/json; charset="unterminated`},
+		{name: "empty param attribute", contentType: "text/plain; =baz"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc, ce := lookupEncoder(c.encoders, tt.contentType)
+
+			require.Nil(t, enc, "an unparsable Content-Type must not return an encoder")
+			require.NotNil(t, ce, "an unparsable Content-Type must short-circuit (C3: never fall back silently)")
+			require.Equal(t, "encode", ce.Op)
+			require.Equal(t, tt.contentType, ce.ContentType,
+				"a parse failure keeps the raw input as debugging context")
+			require.True(t, ce.NotFound)
+			require.False(t, ce.Panicked)
+			require.ErrorIs(t, ce, ErrCodecNotFound, "Err field must wrap the ErrCodecNotFound sentinel")
+		})
+	}
+}

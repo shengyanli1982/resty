@@ -13,13 +13,17 @@ package resty
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -284,6 +288,414 @@ func TestMiddleware_BufferResponseBody_ContentLength(t *testing.T) {
 				return
 			}
 			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// === M1-G coverage wave: helpers (mid* prefix, C-12) ===
+
+// midPlainReader wraps an io.Reader without exposing a sniffable concrete
+// type, so net/http can neither derive a ContentLength nor build a GetBody
+// snapshot from it: the request goes on the wire with unknown length, which
+// is the documented streaming-body contract (11-api §3.2).
+type midPlainReader struct {
+	r io.Reader
+}
+
+// Read implements io.Reader by delegating to the wrapped reader.
+func (p midPlainReader) Read(b []byte) (int, error) { return p.r.Read(b) }
+
+// errMidReadBoom is the sentinel returned by midErrReader (fault injection,
+// 14-testing §4.2).
+var errMidReadBoom = errors.New("mid: body read boom")
+
+// midErrReader always fails Read with errMidReadBoom, simulating a response
+// body that breaks mid-read (14-testing §4.2).
+type midErrReader struct{}
+
+// Read implements io.Reader and always returns errMidReadBoom.
+func (midErrReader) Read([]byte) (int, error) { return 0, errMidReadBoom }
+
+// midLogSink is a minimal logr.LogSink so same-package tests can assign
+// Client.logger a non-discard logger (logr.Discard().IsZero() is true, so a
+// default client never takes the logger-injection arm). It records nothing;
+// identity comparison via Logger.GetSink is the assertion surface. SetLogger
+// arrives in M3-04.
+type midLogSink struct{}
+
+// Init implements logr.LogSink.
+func (midLogSink) Init(logr.RuntimeInfo) {}
+
+// Enabled implements logr.LogSink.
+func (midLogSink) Enabled(int) bool { return false }
+
+// Info implements logr.LogSink.
+func (midLogSink) Info(int, string, ...any) {}
+
+// Error implements logr.LogSink.
+func (midLogSink) Error(error, string, ...any) {}
+
+// WithValues implements logr.LogSink.
+func (s midLogSink) WithValues(...any) logr.LogSink { return s }
+
+// WithName implements logr.LogSink.
+func (s midLogSink) WithName(string) logr.LogSink { return s }
+
+// === M1-G coverage wave: engine branch tests ===
+
+// TestMiddleware_Execute_ClosedClient covers the fail-fast arm of the engine
+// entry (11-api §2.5: requests issued after Close return ErrClientClosed).
+// Close itself arrives in M3-04; the atomic closed flag is authoritative from
+// now on, so the test flips the flag directly. The Response is built via
+// newResponse without a raw response: every getter safely reports zero
+// values (A2, contract C-01) and nothing is dispatched.
+func TestMiddleware_Execute_ClosedClient(t *testing.T) {
+	c := New()
+	transportCalled := false
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		transportCalled = true
+		return nil, errMidReadBoom // MUST never be reached
+	})
+	c.closed.Store(true)
+
+	resp, err := c.R().Get("/after-close")
+
+	require.ErrorIs(t, err, ErrClientClosed, "requests after Close MUST fail with ErrClientClosed (11-api §2.5)")
+	require.False(t, transportCalled, "a closed client MUST NOT dispatch the request")
+	require.NotNil(t, resp, "engine-level failures still return a Response (C-01)")
+	require.Equal(t, 0, resp.StatusCode(), "no raw response was received: getters report zero values (A2)")
+	require.True(t, resp.IsError(), "a zero-value Response reads as erroneous (response.go, T-147)")
+	require.Nil(t, resp.RawResponse())
+	require.Nil(t, resp.Bytes())
+	require.True(t, resp.ReceivedAt().IsZero())
+}
+
+// TestMiddleware_Execute_EncodeLookupMiss covers the encoding-stage
+// short-circuit (HK-008, 11-api §6 C3; the engine-level face of T-124): a
+// pending body under an unregistered Content-Type returns a NotFound
+// *CodecError, the request is never sent, and the Response reports zero
+// values (C-01/A2).
+func TestMiddleware_Execute_EncodeLookupMiss(t *testing.T) {
+	c := New()
+	transportCalled := false
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		transportCalled = true
+		return nil, errMidReadBoom
+	})
+
+	resp, err := c.R().
+		SetHeader("Content-Type", "text/csv").
+		SetBody(map[string]any{"a": 1}).
+		Execute(http.MethodPost, "/encode-miss")
+
+	require.Error(t, err)
+	var ce *CodecError
+	require.True(t, errors.As(err, &ce), "a registry miss MUST surface as *CodecError (C3)")
+	require.Equal(t, "encode", ce.Op)
+	require.Equal(t, "text/csv", ce.ContentType)
+	require.True(t, ce.NotFound, "an unregistered Content-Type is a lookup miss, never a silent fallback")
+	require.False(t, ce.Panicked)
+	require.ErrorIs(t, err, ErrCodecNotFound)
+	require.False(t, transportCalled, "the engine MUST short-circuit before anything is sent")
+	require.NotNil(t, resp)
+	require.Equal(t, 0, resp.StatusCode())
+	require.Nil(t, resp.RawResponse())
+}
+
+// TestMiddleware_Execute_EncodeCodecFailure covers the encode-failure wrap
+// (HK-008, 11-api §7.4 wrap rules 1/3): a codec error returns as
+// *CodecError{Op:"encode"} carrying the raw error in Err (errors.Is chain
+// preserved) and the normalized — lower-cased, parameter-stripped — key as
+// ContentType (11-api §6 C1/C2, error_codec.go field contract).
+func TestMiddleware_Execute_EncodeCodecFailure(t *testing.T) {
+	errCodecBoom := errors.New("mid: encoder boom")
+	c := New()
+	c.SetEncoder("application/x-boom", EncoderFunc(func(w io.Writer, v any) error {
+		return errCodecBoom
+	}))
+	transportCalled := false
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		transportCalled = true
+		return nil, errMidReadBoom
+	})
+
+	resp, err := c.R().
+		SetHeader("Content-Type", "Application/X-Boom; charset=utf-8").
+		SetBody(map[string]string{"k": "v"}).
+		Execute(http.MethodPost, "/encode-boom")
+
+	require.Error(t, err)
+	var ce *CodecError
+	require.True(t, errors.As(err, &ce))
+	require.Equal(t, "encode", ce.Op)
+	require.Equal(t, "application/x-boom", ce.ContentType, "ContentType carries the normalized lookup key")
+	require.False(t, ce.NotFound)
+	require.False(t, ce.Panicked)
+	require.ErrorIs(t, err, errCodecBoom, "the raw codec error MUST stay in the errors.Is chain")
+	require.False(t, transportCalled, "an encode failure MUST short-circuit before dispatch")
+	require.NotNil(t, resp)
+	require.Equal(t, 0, resp.StatusCode())
+}
+
+// TestMiddleware_Execute_BodyStreamPassthrough covers the streaming arm of
+// the build stage (11-api §3.2): a SetBodyStream body is sent as-is without
+// buffering. midPlainReader hides the concrete reader type, so net/http
+// cannot derive a length: the request goes out with unknown ContentLength
+// (chunked on the wire) and no GetBody snapshot (non-replayable).
+func TestMiddleware_Execute_BodyStreamPassthrough(t *testing.T) {
+	var gotBody string
+	var gotLength int64
+	var gotGetBody bool
+	respBody := &trackingReadCloser{Reader: strings.NewReader("")}
+
+	c := New()
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(req.Body)
+		gotBody = string(b)
+		gotLength = req.ContentLength
+		gotGetBody = req.GetBody != nil
+		return midStubResponse(req, http.StatusOK, "", respBody, 0), nil
+	})
+
+	resp, err := c.R().
+		SetBodyStream(midPlainReader{r: strings.NewReader("streamed-payload")}).
+		Execute(http.MethodPost, "/stream")
+
+	require.NoError(t, err)
+	require.True(t, resp.IsSuccess())
+	require.Equal(t, "streamed-payload", gotBody, "the stream MUST be sent as-is (11-api §3.2)")
+	require.Equal(t, int64(0), gotLength, "a streaming body has no knowable length: 0 → chunked (11-api §3.2)")
+	require.False(t, gotGetBody, "a plain stream is non-replayable: no GetBody snapshot")
+	require.True(t, respBody.closed.Load(), "the response body is still closed by the engine (12-perf §3.1)")
+}
+
+// TestMiddleware_Execute_RequestBuildError covers the
+// http.NewRequestWithContext failure path (contract C-01): an invalid method
+// is rejected at build time — before any dispatch — and returns an
+// engine-level error alongside a zero-value Response (A2).
+func TestMiddleware_Execute_RequestBuildError(t *testing.T) {
+	c := New()
+	transportCalled := false
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		transportCalled = true
+		return nil, errMidReadBoom
+	})
+
+	resp, err := c.R().Execute("INVALID METHOD", "/build-error")
+
+	require.Error(t, err, "an invalid HTTP method MUST fail the build stage")
+	require.False(t, transportCalled, "a build failure MUST short-circuit before dispatch")
+	require.NotNil(t, resp)
+	require.Equal(t, 0, resp.StatusCode())
+	require.Nil(t, resp.RawResponse())
+	require.Nil(t, resp.Bytes())
+}
+
+// TestMiddleware_Execute_CookiesMerged covers the cookie build stage (11-api
+// §2.2/§3.1): client-level default cookies and request-level cookies are
+// both attached to the outgoing request.
+func TestMiddleware_Execute_CookiesMerged(t *testing.T) {
+	var captured []*http.Cookie
+
+	c := New()
+	c.SetCookie(&http.Cookie{Name: "clientck", Value: "cv"})
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		captured = req.Cookies()
+		return midStubResponse(req, http.StatusOK, "", &trackingReadCloser{Reader: strings.NewReader("")}, 0), nil
+	})
+
+	_, err := c.R().
+		SetCookie(&http.Cookie{Name: "reqck", Value: "rv"}).
+		Get("/cookies")
+
+	require.NoError(t, err)
+	require.Len(t, captured, 2, "client-level and request-level cookies MUST both be sent")
+	names := make([]string, 0, len(captured))
+	values := make([]string, 0, len(captured))
+	for _, ck := range captured {
+		names = append(names, ck.Name)
+		values = append(values, ck.Value)
+	}
+	require.ElementsMatch(t, []string{"clientck", "reqck"}, names)
+	require.ElementsMatch(t, []string{"cv", "rv"}, values)
+}
+
+// TestMiddleware_Execute_ResponseBodyReadError covers the buffering failure
+// path (12-perf §3.1): a body that breaks mid-read surfaces the raw read
+// error as an engine-level error (C-01), the buffered payload stays nil, and
+// the single deferred cleanup point still closes the body exactly once
+// (contract C-08).
+func TestMiddleware_Execute_ResponseBodyReadError(t *testing.T) {
+	trc := &trackingReadCloser{Reader: midErrReader{}}
+
+	c := New()
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return midStubResponse(req, http.StatusOK, "application/json", trc, 5), nil
+	})
+
+	resp, err := c.R().Get("/read-fail")
+
+	require.ErrorIs(t, err, errMidReadBoom, "the raw body read error MUST surface (C-01)")
+	require.NotNil(t, resp)
+	require.NotNil(t, resp.RawResponse(), "a response was received before the read failed")
+	require.Nil(t, resp.Bytes(), "no payload may be exposed from a failed buffering")
+	require.True(t, trc.closed.Load(), "body MUST be closed on the buffering-failure path (12-perf §3.1)")
+	require.Equal(t, int32(1), trc.closeCount.Load(), "single-point close: Close MUST run exactly once")
+}
+
+// TestMiddleware_Execute_ErrorDecodeFailure covers the non-2xx decode branch
+// (HK-009, C4: decoding is never skipped silently): when the SetError target
+// cannot be decoded from an error response, the failure surfaces as
+// *CodecError{Op:"decode"} and the engine resets the slot so resp.Error()
+// reads nil (response.go Error() contract). errorOnNon2xx stays off, so the
+// decode error is the only error returned.
+func TestMiddleware_Execute_ErrorDecodeFailure(t *testing.T) {
+	body := []byte(`not valid json`)
+	trc := &trackingReadCloser{Reader: bytes.NewReader(body)}
+
+	c := New()
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return midStubResponse(req, http.StatusInternalServerError, "application/json", trc, int64(len(body))), nil
+	})
+
+	var errTarget struct {
+		Message string `json:"message"`
+	}
+	resp, err := c.R().SetError(&errTarget).Get("/error-decode-fail")
+
+	require.Error(t, err, "an error-body decode failure MUST surface (C4)")
+	var ce *CodecError
+	require.True(t, errors.As(err, &ce))
+	require.Equal(t, "decode", ce.Op)
+	require.False(t, ce.NotFound)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusInternalServerError, resp.StatusCode(), "the Response stays authoritative for the status")
+	require.Nil(t, resp.Error(), "on decode failure the engine resets the slot so Error() reads nil (response.go contract)")
+	require.True(t, trc.closed.Load(), "single-point close still owns the body (12-perf §3.1)")
+	require.Equal(t, int32(1), trc.closeCount.Load())
+}
+
+// TestMiddleware_BufferResponseBody_LimitAndCap extends the ContentLength
+// table with the limit and preallocation-cap semantics (T-101, 12-perf §6.2
+// rule 9): an unknown (-1) length under a limit buffers at most limit bytes,
+// a declared length beyond the 1 MiB cap never drives the upfront allocation
+// (the buffer starts at the cap and grows amortized while the body actually
+// arrives), and a failing body reader surfaces its error with a nil buffer.
+func TestMiddleware_BufferResponseBody_LimitAndCap(t *testing.T) {
+	t.Run("unknown length truncates to limit", func(t *testing.T) {
+		raw := &http.Response{
+			ContentLength: -1,
+			Body:          io.NopCloser(strings.NewReader("0123456789abcdef")),
+		}
+		got, err := bufferResponseBody(raw, 8)
+		require.NoError(t, err)
+		require.Equal(t, []byte("01234567"), got, "the limit truncates the buffered payload (T-101)")
+	})
+
+	t.Run("declared length beyond cap buffers fully", func(t *testing.T) {
+		raw := &http.Response{
+			ContentLength: 2 * maxResponseBodyPrealloc,
+			Body:          io.NopCloser(strings.NewReader("small")),
+		}
+		got, err := bufferResponseBody(raw, 0)
+		require.NoError(t, err)
+		require.Equal(t, []byte("small"), got,
+			"an untrusted Content-Length bounds preallocation only, never the actual read (12-perf §6.2 rule 9)")
+	})
+
+	t.Run("read error surfaces with nil buffer", func(t *testing.T) {
+		raw := &http.Response{
+			ContentLength: 5,
+			Body:          io.NopCloser(midErrReader{}),
+		}
+		got, err := bufferResponseBody(raw, 0)
+		require.ErrorIs(t, err, errMidReadBoom)
+		require.Nil(t, got)
+	})
+}
+
+// TestMiddleware_DecodeBody_Errors covers the decode routing failures at the
+// unit level (HK-009, 11-api §6 C4 / §7.4): an unregistered or unparsable
+// Content-Type returns a NotFound *CodecError{Op:"decode"} (never a silent
+// skip), and a codec failure wraps the raw error under the normalized key.
+func TestMiddleware_DecodeBody_Errors(t *testing.T) {
+	c := New()
+
+	t.Run("registry miss", func(t *testing.T) {
+		var target map[string]any
+		err := c.decodeBody("text/csv", []byte("a,b"), &target)
+
+		var ce *CodecError
+		require.True(t, errors.As(err, &ce))
+		require.Equal(t, "decode", ce.Op)
+		require.Equal(t, "text/csv", ce.ContentType)
+		require.True(t, ce.NotFound, "a missing decoder MUST short-circuit, never skip silently (C4)")
+		require.ErrorIs(t, err, ErrCodecNotFound)
+	})
+
+	t.Run("unparsable content type keeps raw input", func(t *testing.T) {
+		var target map[string]any
+		err := c.decodeBody(`application/json; charset="unterminated`, []byte("{}"), &target)
+
+		var ce *CodecError
+		require.True(t, errors.As(err, &ce))
+		require.True(t, ce.NotFound)
+		require.Equal(t, `application/json; charset="unterminated`, ce.ContentType,
+			"a parse failure keeps the raw input as debugging context (C-02)")
+	})
+
+	t.Run("codec failure wraps raw error", func(t *testing.T) {
+		var target map[string]any
+		err := c.decodeBody("application/json", []byte("not json"), &target)
+
+		var ce *CodecError
+		require.True(t, errors.As(err, &ce))
+		require.Equal(t, "decode", ce.Op)
+		require.Equal(t, "application/json", ce.ContentType, "ContentType carries the normalized key")
+		require.False(t, ce.NotFound)
+		require.Error(t, ce.Err, "the raw codec error stays accessible via Err/Unwrap")
+	})
+}
+
+// TestMiddleware_InjectRequestValues_Logger covers the logger arm of the D-21
+// conditional injection (11-api §8.1/§8.2): a configured (non-discard) logger
+// is injected via logr.NewContext, so LoggerFromContext — and third-party
+// code reading logr.FromContext — observes the very same logger. Client.logger
+// is assigned directly because SetLogger only arrives in M3-04.
+func TestMiddleware_InjectRequestValues_Logger(t *testing.T) {
+	sink := midLogSink{}
+	c := New()
+	c.logger = logr.New(sink) // non-zero: logr.Discard().IsZero() == true
+
+	ctx := injectRequestValues(context.Background(), c)
+
+	got := LoggerFromContext(ctx)
+	require.False(t, got.IsZero(), "the configured logger MUST be injected (11-api §8.2)")
+	require.Equal(t, sink, got.GetSink(), "the injected logger MUST be the client logger")
+	require.NotEmpty(t, RequestIDFromContext(ctx), "T-161: the request ID is non-empty when injection is enabled")
+	require.False(t, StartedAtFromContext(ctx).IsZero(), "T-163: the start time is injected")
+	require.Equal(t, "", ClientNameFromContext(ctx),
+		"an unnamed client injects no name (per-value zero-cost omission, §8.2)")
+}
+
+// TestMiddleware_AppendQuery_EmptyEncoded covers the degenerate merge result
+// (appendQuery contract: with no parameters u is returned unchanged, B1
+// budget): parameter maps whose encoding is empty (keys without values) leave
+// u unchanged — no dangling "?" or "&" separator is appended.
+func TestMiddleware_AppendQuery_EmptyEncoded(t *testing.T) {
+	tests := []struct {
+		name         string
+		u            string
+		clientParams url.Values
+		reqParams    url.Values
+	}{
+		{name: "client-only empty values", u: "http://x/p", clientParams: url.Values{"a": {}}, reqParams: nil},
+		{name: "both sides empty values", u: "http://x/p?a=1", clientParams: url.Values{"b": {}}, reqParams: url.Values{"c": {}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.u, appendQuery(tt.u, tt.clientParams, tt.reqParams),
+				"an empty encoding MUST return u unchanged (no dangling separator)")
 		})
 	}
 }

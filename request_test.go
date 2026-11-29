@@ -9,10 +9,12 @@ package resty
 // observable at field level (12-perf §2.1, M1-12 task card).
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -93,6 +95,28 @@ func TestRequest_SetHeaders_SetsAllPairs(t *testing.T) {
 	require.Equal(t, "3", r.header.Get("X-A"))
 }
 
+// TestRequest_AddHeader_AppendsMultiValue verifies the §3.1 append semantics:
+// AddHeader preserves existing values for the key (multi-value header), in
+// contrast to SetHeader which overwrites them. The first AddHeader call also
+// covers the lazy-init path (12-perf §2.1).
+func TestRequest_AddHeader_AppendsMultiValue(t *testing.T) {
+	r := New().R()
+	require.Nil(t, r.header)
+
+	ret := r.AddHeader("X-Multi", "1")
+	require.Same(t, r, ret)
+	require.NotNil(t, r.header, "AddHeader MUST lazily initialize the header map")
+
+	r.AddHeader("X-Multi", "2")
+	require.Equal(t, []string{"1", "2"}, r.header.Values("X-Multi"),
+		"AddHeader MUST append, preserving existing values (11-api §3.1)")
+
+	// Contrast with SetHeader: overwriting collapses the multi-value key.
+	r.SetHeader("X-Multi", "3")
+	require.Equal(t, []string{"3"}, r.header.Values("X-Multi"),
+		"SetHeader MUST overwrite where AddHeader appends (11-api §3.1)")
+}
+
 // TestRequest_SetQueryParam_OverwritesSameKey verifies the §3.1 overwrite
 // semantics for a single query parameter.
 func TestRequest_SetQueryParam_OverwritesSameKey(t *testing.T) {
@@ -120,6 +144,28 @@ func TestRequest_SetQueryParams_SetsAllPairs(t *testing.T) {
 
 	r.SetQueryParams(map[string]string{"a": "3"})
 	require.Equal(t, "3", r.queryParams.Get("a"))
+}
+
+// TestRequest_AddQueryParam_AppendsMultiValue verifies the §3.1 append
+// semantics for query params, mirroring AddHeader: AddQueryParam preserves
+// existing values for the key while SetQueryParam overwrites them. The first
+// call also covers the lazy-init path (12-perf §2.1).
+func TestRequest_AddQueryParam_AppendsMultiValue(t *testing.T) {
+	r := New().R()
+	require.Nil(t, r.queryParams)
+
+	ret := r.AddQueryParam("tag", "go")
+	require.Same(t, r, ret)
+	require.NotNil(t, r.queryParams, "AddQueryParam MUST lazily initialize the query map")
+
+	r.AddQueryParam("tag", "resty")
+	require.Equal(t, []string{"go", "resty"}, r.queryParams["tag"],
+		"AddQueryParam MUST append, preserving existing values (11-api §3.1)")
+
+	// Contrast with SetQueryParam: overwriting collapses the multi-value key.
+	r.SetQueryParam("tag", "only")
+	require.Equal(t, []string{"only"}, r.queryParams["tag"],
+		"SetQueryParam MUST overwrite where AddQueryParam appends (11-api §3.1)")
 }
 
 // TestRequest_SetPathParam_StoresValue verifies the singular path-param
@@ -151,6 +197,26 @@ func TestRequest_SetCookie_AppendsInOrder(t *testing.T) {
 	require.Equal(t, []*http.Cookie{c1, c2, c3}, r.cookies)
 }
 
+// TestRequest_SetCookies_LazyInitFirstTouch covers the lazy-init branch of
+// SetCookies (12-perf §2.1): the cookie slice MUST be created when SetCookies
+// is the first cookie mutation, all given cookies MUST land in call order,
+// and an empty input MUST be a no-op (11-api §3.1).
+func TestRequest_SetCookies_LazyInitFirstTouch(t *testing.T) {
+	r := New().R()
+	require.Nil(t, r.cookies)
+
+	c1 := &http.Cookie{Name: "a", Value: "1"}
+	c2 := &http.Cookie{Name: "b", Value: "2"}
+	ret := r.SetCookies([]*http.Cookie{c1, c2})
+	require.Same(t, r, ret)
+	require.Equal(t, []*http.Cookie{c1, c2}, r.cookies,
+		"SetCookies MUST lazily initialize the slice and append all cookies in order")
+
+	r.SetCookies(nil)
+	require.Equal(t, []*http.Cookie{c1, c2}, r.cookies,
+		"an empty input MUST be a no-op")
+}
+
 // TestRequest_LazyInit_UnsetMapsSlicesNil verifies the lazy-initialization
 // guarantee (12-perf §2.1, M1-12 task card): header/queryParams/cookies/
 // pathParams MUST stay nil until the first Set touches them, so a plain GET
@@ -167,6 +233,77 @@ func TestRequest_LazyInit_UnsetMapsSlicesNil(t *testing.T) {
 	require.Nil(t, r.queryParams, "touching one container MUST NOT initialize the others")
 	require.Nil(t, r.cookies)
 	require.Nil(t, r.pathParams)
+}
+
+// TestRequest_SetHeaders_LazyInitFirstTouch covers the lazy-init branch of
+// SetHeaders (12-perf §2.1): the header map MUST be created when SetHeaders
+// is the first header mutation, and an empty input map MUST be a safe no-op
+// beyond that initialization (11-api §3.1).
+func TestRequest_SetHeaders_LazyInitFirstTouch(t *testing.T) {
+	r := New().R()
+	require.Nil(t, r.header)
+
+	ret := r.SetHeaders(map[string]string{"X-A": "1", "X-B": "2"})
+	require.Same(t, r, ret)
+	require.NotNil(t, r.header, "SetHeaders MUST lazily initialize the header map")
+	require.Equal(t, "1", r.header.Get("X-A"))
+	require.Equal(t, "2", r.header.Get("X-B"))
+
+	r.SetHeaders(map[string]string{})
+	require.Len(t, r.header, 2, "an empty input MUST NOT remove existing headers")
+}
+
+// TestRequest_SetQueryParams_LazyInitFirstTouch covers the lazy-init branch
+// of SetQueryParams (12-perf §2.1): the query map MUST be created when
+// SetQueryParams is the first query mutation, and an empty input map MUST be
+// a safe no-op beyond that initialization (11-api §3.1).
+func TestRequest_SetQueryParams_LazyInitFirstTouch(t *testing.T) {
+	r := New().R()
+	require.Nil(t, r.queryParams)
+
+	ret := r.SetQueryParams(map[string]string{"a": "1", "b": "2"})
+	require.Same(t, r, ret)
+	require.NotNil(t, r.queryParams, "SetQueryParams MUST lazily initialize the query map")
+	require.Equal(t, "1", r.queryParams.Get("a"))
+	require.Equal(t, "2", r.queryParams.Get("b"))
+
+	r.SetQueryParams(map[string]string{})
+	require.Len(t, r.queryParams, 2, "an empty input MUST NOT remove existing params")
+}
+
+// TestRequest_SetTimeout_StoresOverride covers the request-level timeout
+// setter (11-api §3.4): the duration is stored for the engine, a positive
+// value overrides the Client-level requestTimeout, and 0 means "inherit the
+// Client level" (contract C-03, resolved by withAttemptTimeout at execution
+// time). The deadline bounds below are deliberately coarse (minutes around a
+// seconds/hours target) so the assertions stay deterministic on slow CI.
+func TestRequest_SetTimeout_StoresOverride(t *testing.T) {
+	c := New().SetTimeout(time.Hour)
+	r := c.R()
+	require.Zero(t, r.requestTimeout)
+
+	ret := r.SetTimeout(2 * time.Second)
+	require.Same(t, r, ret)
+	require.Equal(t, 2*time.Second, r.requestTimeout)
+
+	// Observable part of the C-03 resolution: a positive request-level
+	// override wins over the Client-level timeout.
+	ctx, cancel := withAttemptTimeout(context.Background(), c, r)
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	require.True(t, ok, "a positive resolved timeout MUST install a deadline")
+	require.WithinDuration(t, time.Now().Add(2*time.Second), deadline, time.Minute,
+		"the request-level override MUST win over the Client-level timeout")
+
+	// Zero means inherit: a fresh Request without SetTimeout resolves to the
+	// Client-level duration (11-api §3.4, C-03).
+	r2 := c.R()
+	ctx2, cancel2 := withAttemptTimeout(context.Background(), c, r2)
+	defer cancel2()
+	deadline2, ok2 := ctx2.Deadline()
+	require.True(t, ok2)
+	require.WithinDuration(t, time.Now().Add(time.Hour), deadline2, time.Minute,
+		"requestTimeout==0 MUST inherit the Client-level timeout")
 }
 
 // TestRequest_SetBody_StructAutoJSON is T-103: SetBody(struct) without an

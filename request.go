@@ -54,11 +54,12 @@ type Request struct {
 	result any // decode target for a successful (2xx) response
 	error_ any // decode target for a non-2xx response
 
-	// Debug controls.
-	debug      bool // enable per-request debug logging
-	curlOutput bool // print the equivalent curl command
+	// Debug controls. Pre-seeded in M1 per guardrail G-07; consumed when
+	// request_debug.go lands (00-dev-plan M3-02).
+	debug      bool //nolint:unused // enable per-request debug logging; wired in M3-02 (request_debug.go SetDebug)
+	curlOutput bool //nolint:unused // print the equivalent curl command; wired in M3-02 (request_debug.go EnableCurlOutput)
 
-	retryCount *int // nil = inherit the Client-level retry count
+	retryCount *int //nolint:unused // nil = inherit the Client-level retry count; wired in M2-07 (retry.go ErrBodyStreamNoRetry short-circuit)
 
 	// Internal engine state.
 	attempt    int           // current attempt number (1-based)

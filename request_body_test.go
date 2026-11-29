@@ -63,6 +63,28 @@ func TestRequest_SetBody_StringDirect(t *testing.T) {
 		"pass-through bodies MUST NOT get an automatic Content-Type")
 }
 
+// TestRequest_SetBody_ReaderInferredAsStream covers the io.Reader inference
+// branch of SetBody (11-api §3.2): a Reader body MUST behave identically to
+// SetBodyStream — recorded as a non-replayable stream with the byte-oriented
+// representations cleared. It also pins the "last call wins" replacement
+// rule documented on SetBody.
+func TestRequest_SetBody_ReaderInferredAsStream(t *testing.T) {
+	r := New().R()
+	reader := strings.NewReader("stream payload")
+
+	// A prior pass-through body MUST be cleared when a stream replaces it
+	// ("SetBody replaces any previously configured body representation").
+	r.SetBody([]byte("raw"))
+	require.NotNil(t, r.bodyBytes)
+
+	ret := r.SetBody(reader)
+	require.Same(t, r, ret)
+	require.True(t, r.isBodyStream, "SetBody(io.Reader) MUST flag the body as a non-replayable stream")
+	require.Same(t, reader, r.bodyStream, "the stream MUST be recorded as given")
+	require.Nil(t, r.bodyBytes, "the replaced pass-through body MUST be cleared")
+	require.Nil(t, r.body, "no encode-pending value MUST remain after a stream body is set")
+}
+
 // TestRequest_SetBodyStream_DisablesRetry is T-106 (M1 scope per the task
 // card): SetBodyStream marks the body as a non-replayable stream. The
 // ErrBodyStreamNoRetry short-circuit for retryCount>0 is wired into the retry

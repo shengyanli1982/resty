@@ -22,7 +22,7 @@ func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 // (sync.Once; the first request builds implicitly), installing the result
 // into httpClient.Transport — the engine dispatch path (httpClient.Do) stays
 // untouched, so redirect and cookie-jar semantics keep working (T-169).
-func (c *Client) buildTransport() http.RoundTripper {
+func (c *Client) buildTransport() http.RoundTripper { //nolint:unused // wired in M2-06 (transport decoration chain, T-165)
 	base := c.httpClient.Transport
 	if base == nil {
 		base = http.DefaultTransport
