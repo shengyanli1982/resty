@@ -89,6 +89,18 @@ func (r *Request) SetHeaders(headers map[string]string) *Request {
 	return r
 }
 
+// AddHeader appends a value to the given header key, preserving any existing
+// values (multi-value header), in contrast to SetHeader which overwrites them
+// (11-api §3.1). The header map is lazily initialized on first use (12-perf
+// §2.1).
+func (r *Request) AddHeader(key, value string) *Request {
+	if r.header == nil {
+		r.header = make(http.Header, 4)
+	}
+	r.header.Add(key, value)
+	return r
+}
+
 // SetQueryParam sets a single URL query parameter, overwriting any existing
 // value for key (11-api §3.1). The query map is lazily initialized on first
 // use (12-perf §2.1).
@@ -110,6 +122,18 @@ func (r *Request) SetQueryParams(params map[string]string) *Request {
 	for k, v := range params {
 		r.queryParams.Set(k, v)
 	}
+	return r
+}
+
+// AddQueryParam appends a value to the given query parameter key, preserving
+// any existing values for that key, in contrast to SetQueryParam which
+// overwrites them (11-api §3.1). The query map is lazily initialized on first
+// use (12-perf §2.1).
+func (r *Request) AddQueryParam(key, value string) *Request {
+	if r.queryParams == nil {
+		r.queryParams = make(url.Values, 4)
+	}
+	r.queryParams.Add(key, value)
 	return r
 }
 
