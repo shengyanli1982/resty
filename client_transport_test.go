@@ -458,3 +458,140 @@ func TestCovTransport_SetTLSClientConfig_ExistingTransport(t *testing.T) {
 	assert.Same(t, second, tr.TLSClientConfig,
 		"cfg MUST be passed through onto the existing transport (11-api §2.2)")
 }
+
+// TestCovTransport_SetTLSClientConfig_CapturesDirectBase covers the
+// baseTransport-capture arm of SetTLSClientConfig's *http.Transport case when
+// no setter captured the base yet: a directly-installed *http.Transport (the
+// in-package injection path, baseTransport still nil) MUST be recorded as the
+// undecorated chain base so a later Clone carries the TLS-configured transport
+// instead of re-decorating a frozen chain (P0-1).
+func TestCovTransport_SetTLSClientConfig_CapturesDirectBase(t *testing.T) {
+	c := New()
+	tr := &http.Transport{}
+	c.httpClient.Transport = tr // direct injection: baseTransport stays nil
+	assert.Nil(t, c.baseTransport, "precondition: no setter captured the base yet")
+
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec // test-only minimal TLS config
+	assert.Same(t, c, c.SetTLSClientConfig(cfg))
+	assert.Same(t, cfg, tr.TLSClientConfig, "cfg lands on the existing transport (11-api §2.2)")
+	assert.Same(t, tr, c.baseTransport,
+		"the existing *http.Transport is captured as the undecorated base (P0-1)")
+}
+
+// TestTransport_WrapTransport_NilIgnored is the P1-1① regression (L5
+// code-quality report P1-1; hook spec §6.1.1 nil policy): WrapTransport(nil)
+// MUST be ignored with a V(1) log — aligned with the eight hook registration
+// APIs (client_hook.go logNilHook) — and MUST NOT be appended. Appending nil
+// would make the first request panic on a nil func call inside buildTransport,
+// escaping the engine (the report's computed evidence). A real wrapper
+// registered alongside the ignored nil still builds and fires exactly once.
+func TestTransport_WrapTransport_NilIgnored(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	c := newTestClient(t, srv)
+	var calls atomic.Int32
+	c.WrapTransport(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return rt.RoundTrip(req)
+		})
+	})
+	assert.Same(t, c, c.WrapTransport(nil), "WrapTransport(nil) keeps chaining (P1-1)")
+	assert.Len(t, c.transportWrappers, 1,
+		"the nil wrapper MUST NOT be appended (P1-1: a nil func would panic buildTransport)")
+
+	// The request MUST NOT panic and MUST succeed through the real wrapper.
+	resp, err := c.R().Get("/nil-wrapper")
+	require.NoError(t, err, "a nil wrapper MUST NOT panic the request (P1-1)")
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+	assert.Equal(t, int32(1), calls.Load(), "the real wrapper still fires exactly once")
+}
+
+// TestTransport_Build_PanicLeavesBuiltSet is the P1-1② regression: Build sets
+// c.built BEFORE buildTransport runs, so even if a wrapper's construction
+// panics, the client never enters the once-consumed-but-built==false limbo
+// that (in the old order) permanently disabled the D-27 freeze guard. After
+// the propagated panic, built is true and a later WrapTransport is rejected on
+// the sticky deferred error channel — proving the freeze guard survived.
+func TestTransport_Build_PanicLeavesBuiltSet(t *testing.T) {
+	c := New()
+	c.WrapTransport(func(http.RoundTripper) http.RoundTripper {
+		panic("t-p1-1-construction-boom") // panics when buildTransport invokes it
+	})
+
+	require.False(t, c.built, "precondition: not built yet")
+	require.Panics(t, func() { _ = c.Build() },
+		"the wrapper construction panic propagates (Build has no recover guard)")
+	assert.True(t, c.built,
+		"P1-1②: built MUST be set even though buildTransport panicked — no limbo")
+
+	// D-27 freeze guard intact: post-panic registration is rejected + recorded.
+	c.WrapTransport(func(rt http.RoundTripper) http.RoundTripper { return rt })
+	require.Error(t, c.err,
+		"the freeze guard survived the panic: post-Build WrapTransport is rejected (D-27)")
+	assert.Error(t, c.Build(),
+		"Build is a no-op now (Once consumed by the panic) and reports the sticky error")
+}
+
+// TestTransport_SettersFrozenAfterBuild is the P1-3 regression (L5 spec-review
+// report P1-3; hook spec §6.5.5): calling ANY CFG-002 transport setter after
+// the Build freeze MUST record the sticky deferred error (c.err) + logr.Error,
+// MUST NOT take effect, MUST NOT panic, and MUST NOT be silently ignored. The
+// next Do() returns the recorded error. SetTransport is asserted in full
+// (sticky c.err + no replacement + next-request error); the other four setters
+// are asserted frozen (no-op, no transport mutation, still chaining).
+func TestTransport_SettersFrozenAfterBuild(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	var hits atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	sink := &m211LogSink{}
+	c := newTestClient(t, srv)
+	c.logger = logr.New(sink)
+
+	// Freeze the chain via the implicit Build on the first request.
+	resp, err := c.R().Get("/freeze")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+	require.True(t, c.built, "the first request froze the chain")
+	require.Equal(t, int32(1), hits.Load())
+
+	frozen := c.httpClient.Transport
+
+	// SetTransport after Build: rejected, sticky c.err recorded, no effect.
+	replacement := &m211MarkerRT{body: "must-not-install"}
+	assert.Same(t, c, c.SetTransport(replacement), "the setter keeps chaining even when rejected")
+	require.Error(t, c.err, "§6.5.5: post-Build SetTransport MUST record c.err")
+	assert.Same(t, frozen, c.httpClient.Transport,
+		"§6.5.5: the rejected SetTransport MUST NOT replace the frozen Transport")
+	assert.NotSame(t, replacement, c.httpClient.Transport)
+	assert.GreaterOrEqual(t, sink.countErrors(), 1,
+		"§6.5.5: the rejection MUST be logged via logr.Error")
+
+	// The next request returns the sticky deferred error and never hits the server.
+	_, err2 := c.R().Get("/after-freeze")
+	assert.ErrorIs(t, err2, c.err, "the next Do() returns the recorded error (§6.5.5, T-17)")
+	assert.Equal(t, int32(1), hits.Load(), "no request reaches the server after the rejection")
+
+	// The other four CFG-002 setters are equally frozen: each keeps chaining,
+	// is a no-op, and leaves the transport untouched (first-error-wins keeps
+	// c.err stable across the additional rejections).
+	firstErr := c.err
+	assert.Same(t, c, c.SetHTTPClient(&http.Client{}))
+	assert.Same(t, c, c.SetTLSClientConfig(&tls.Config{MinVersion: tls.VersionTLS12}))
+	assert.Same(t, c, c.SetCheckRedirect(func(*http.Request, []*http.Request) error { return nil }))
+	assert.Same(t, c, c.SetCookieJar(nil))
+	assert.Same(t, frozen, c.httpClient.Transport,
+		"no frozen setter mutated the transport (P1-3)")
+	assert.Same(t, firstErr, c.err, "c.err stays the first recorded error (first-error-wins)")
+	assert.GreaterOrEqual(t, sink.countErrors(), 5,
+		"§6.5.5: every rejected setter logs (MUST NOT silently ignore)")
+}

@@ -99,6 +99,20 @@ type Client struct {
 	// when buildTransport runs (M2-06 client_transport.go Build).
 	transportWrappers []TransportWrapper
 
+	// baseTransport is the UNDECORATED base RoundTripper the HK-007 chain is
+	// built on top of (P0-1 fix). It is captured by SetTransport /
+	// SetHTTPClient / SetTLSClientConfig and NEVER rewritten by Build, so it
+	// stays the pristine base even after httpClient.Transport holds the frozen
+	// decorated chain. buildTransport reads this field (not the possibly
+	// decorated httpClient.Transport) as the chain base, and Clone copies it
+	// onto the clone's own *http.Client — that is what stops a clone's implicit
+	// Build from re-decorating the parent's already-frozen chain (double
+	// wrapping + the parent's shared-write data race). nil means "no explicit
+	// base": buildTransport then falls back to httpClient.Transport (for the
+	// direct-field-injection test path) and finally to http.DefaultTransport.
+	// Construction-phase write only (A5); read by buildTransport and Clone.
+	baseTransport http.RoundTripper
+
 	// Build state (M2-06, 12-perf §4.3): buildOnce makes Build idempotent —
 	// the decorated transport chain is computed and installed exactly once,
 	// even when concurrent first requests trigger the implicit build (T-85,
@@ -163,19 +177,22 @@ type Client struct {
 //   - logger: logr.Discard() (zero-overhead no-op logging)
 //   - reverseResponseHooks: true (post-hooks run in reverse order)
 //   - retryCount: 0 (no retry)
+//   - allowHostOverride: true (hook spec §7.1: hooks MAY rewrite the request
+//     host by default; SetAllowHostOverride(false) opts into the SSRF
+//     re-check gate — D-37)
 //   - encoders/decoders: the built-in JSON codec registered for
 //     "application/json" (CFG-004)
 //
 // Every other field is zero: no base URL, no timeouts (all three layers
-// unbounded), no body limits, errorOnNon2xx and allowHostOverride disabled.
-// Per A7 setters and New never fail; configuration validation is deferred to
-// the execute path.
+// unbounded), no body limits, errorOnNon2xx disabled. Per A7 setters and New
+// never fail; configuration validation is deferred to the execute path.
 func New() *Client {
 	c := &Client{
 		httpClient:           &http.Client{},
 		logger:               logr.Discard(),
 		reverseResponseHooks: true,
 		retryCount:           0,
+		allowHostOverride:    true,
 		encoders:             make(map[string]Encoder, 2),
 		decoders:             make(map[string]Decoder, 2),
 	}
@@ -285,8 +302,12 @@ func (c *Client) SetErrorOnNon2xx(enabled bool) *Client {
 }
 
 // SetAllowHostOverride controls whether hooks are allowed to rewrite the
-// request Host (SSRF guard, 11-api §2.2). Default false: the engine keeps
-// the Host derived from the URL.
+// request host (SSRF guard, hook spec §7.1, 11-api §2.2). Default true (D-37,
+// hook spec §7.1 "默认 true"): hook rewrites of the wire URL host are
+// honored. Setting false arms the SSRF re-check gate: the engine MUST verify
+// after HK-010 (and before RoundTrip) that the final host did not deviate
+// from the original target, short-circuiting with an error + logr.Error when
+// it did (§7.1, §5.1.2 step 9, T-31/T-46).
 func (c *Client) SetAllowHostOverride(allow bool) *Client {
 	c.allowHostOverride = allow
 	return c

@@ -13,11 +13,13 @@ package resty
 // this same package.
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,6 +81,8 @@ func TestResponse_NilSafeGetters(t *testing.T) {
 	assert.Nil(t, resp.Request())
 	assert.Nil(t, resp.RawResponse())
 	assert.True(t, resp.ReceivedAt().IsZero())
+	// Elapsed (hook spec §4.2.3) reads 0 when no round trip completed (A2).
+	assert.Zero(t, resp.Elapsed())
 
 	// Body accessors (11-api §4.2): nothing was buffered and there is no
 	// underlying body (T-147: String()=="").
@@ -155,4 +159,42 @@ func TestResponse_Request_BackReference(t *testing.T) {
 
 	assert.Same(t, req, resp.Request(),
 		"Request() MUST return the originating *Request (11-api §4.1)")
+}
+
+// TestResponse_Elapsed_RoundTripDuration verifies Elapsed() reports the
+// per-attempt RoundTrip duration (hook spec §4.2.3 "本轮 RoundTrip 耗时"): a
+// response from a server that delays ~30ms reports an elapsed of at least that
+// delay, and the value is already settled when HK-002 OnAfterResponse fires
+// (UC-02/UC-03 latency observation, P1-1).
+func TestResponse_Elapsed_RoundTripDuration(t *testing.T) {
+	const delay = 30 * time.Millisecond
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(delay)
+		w.WriteHeader(http.StatusOK)
+	})
+	c := newTestClient(t, srv)
+	t.Cleanup(respTestReleaseIdleConns)
+
+	// HK-002 reads Elapsed() while the attempt is still in flight; the engine
+	// stamps resp.elapsed before dispatching the hook (middleware.go).
+	var hookElapsed time.Duration
+	c.OnAfterResponse(func(_ context.Context, _ *Request, resp *Response) error {
+		hookElapsed = resp.Elapsed()
+		return nil
+	})
+
+	resp, err := c.R().Get("/slow")
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	assert.GreaterOrEqual(t, resp.Elapsed(), delay,
+		"Elapsed() MUST cover at least the server-side delay (RoundTrip duration)")
+	assert.Less(t, resp.Elapsed(), 5*time.Second,
+		"Elapsed() MUST stay bounded (monotonic subtraction, no wall-clock drift)")
+
+	// The hook observed the same settled, non-zero value the caller reads.
+	assert.GreaterOrEqual(t, hookElapsed, delay,
+		"HK-002 MUST observe a settled Elapsed() (hook spec §4.2.3 precondition)")
+	assert.Equal(t, resp.Elapsed(), hookElapsed,
+		"HK-002 and the caller read the same immutable Elapsed()")
 }

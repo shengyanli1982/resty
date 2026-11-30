@@ -422,6 +422,7 @@ func TestCovResponse_NilReceiverGetters(t *testing.T) {
 	assert.Nil(t, resp.Request())
 	assert.Nil(t, resp.RawResponse())
 	assert.True(t, resp.ReceivedAt().IsZero())
+	assert.Zero(t, resp.Elapsed())
 	assert.False(t, resp.DecodeSkipped())
 	assert.Equal(t, TraceInfo{}, resp.TraceInfo())
 	assert.Equal(t, "", resp.String())

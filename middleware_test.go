@@ -124,8 +124,9 @@ func midCloseIdleConns(t *testing.T) {
 }
 
 // TestMiddleware_OrchestrationOrder pins the §7 data-flow ordering of the M1
-// pipeline: encode -> build -> RoundTrip -> buffer -> decode, with the
-// single-point close firing last when execute returns. A custom RoundTripper
+// pipeline: encode -> build -> RoundTrip -> buffer, with the single-point
+// close firing when the attempt frame returns and decode running last as the
+// post-loop step (hook spec §5.1.2 step 14b, P1-2). A custom RoundTripper
 // observes the built request and the response-body lifecycle.
 func TestMiddleware_OrchestrationOrder(t *testing.T) {
 	rec := &midRecorder{}
@@ -171,12 +172,16 @@ func TestMiddleware_OrchestrationOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.IsSuccess())
 
-	// Ordering of the orchestration main flow (10-arch §7): the close is the
-	// deferred single-point cleanup and therefore fires after decode.
+	// Ordering of the orchestration main flow (10-arch §7 + hook spec §5.1.2):
+	// the close is the deferred single-point cleanup that fires when the
+	// attempt frame returns; decode (HK-009) now runs AFTER the retry loop
+	// exits (step 14b, P1-2), so it observes the already-closed body via the
+	// in-memory buffer — which also satisfies HK-011's "Body MUST already be
+	// closed" precondition (§4.1.1). Hence close precedes decode.
 	require.Equal(t,
-		[]string{"encode", "roundtrip", "buffer", "decode", "close"},
+		[]string{"encode", "roundtrip", "buffer", "close", "decode"},
 		rec.snapshot(),
-		"pipeline stages MUST run in the §7 data-flow order")
+		"pipeline stages MUST run in the §7 / §5.1.2 data-flow order")
 
 	// The build stage produced a request carrying the encoded body and the
 	// default Content-Type for an encoded body (T-103), proving encode->build.
@@ -190,10 +195,12 @@ func TestMiddleware_OrchestrationOrder(t *testing.T) {
 // first test, roadmap Key Finding 2) ===
 
 // TestMiddleware_HookOrderInvariant replays the complete orchestration chain
-// through hookRecorder and pins the roadmap §9.13 design invariant:
+// through hookRecorder and pins the hook spec §5.1.2 design invariant (SSOT;
+// the roadmap §9.13 order it supersedes placed decode before HK-004 — the
+// P1-2 fix aligns these assertions with the hook spec):
 //
-//	encode(HK-008) → HK-001 → HK-010 → RoundTrip → HK-002 →
-//	decode(HK-009) → HK-011 → HK-004 → [HK-005]
+//	per attempt: encode(HK-008) → HK-001 → HK-010 → RoundTrip → HK-002 → HK-004 → [HK-005 → loop]
+//	after loop:  decode(HK-009) → HK-011   (once on the final response, step 14b)
 //
 // Coverage: the client+request two-level segmented iteration (hook spec
 // §5.3.1: forward hooks run client-segment first, post hooks HK-002/HK-011
@@ -319,10 +326,10 @@ func TestMiddleware_HookOrderInvariant(t *testing.T) {
 			"HK-010/client/0", "HK-010/request/0",
 			"RoundTrip/engine/0",
 			"HK-002/request/0", "HK-002/client/0", // reversed: request segment exits first
-			"HK-009/codec/0",                      // decode
-			"HK-011/request/0", "HK-011/client/0", // reversed like HK-002
 			"HK-004/client/0", "HK-004/request/0", // false,false → no retry → no HK-005
-		}, hr.order(), "the full chain MUST follow roadmap §9.13 (post-hooks reversed by default)")
+			"HK-009/codec/0",                      // decode (post-loop step 14b, P1-2)
+			"HK-011/request/0", "HK-011/client/0", // reversed like HK-002
+		}, hr.order(), "the full chain MUST follow hook spec §5.1.2 (HK-004 step 12 precedes the post-loop decode step 14b; post-hooks reversed by default)")
 	})
 
 	t.Run("full chain SetReverseResponseHooks(false)", func(t *testing.T) {
@@ -345,9 +352,9 @@ func TestMiddleware_HookOrderInvariant(t *testing.T) {
 			"HK-010/client/0", "HK-010/request/0",
 			"RoundTrip/engine/0",
 			"HK-002/client/0", "HK-002/request/0", // escape switch: forward order
-			"HK-009/codec/0",
+			"HK-004/client/0", "HK-004/request/0", // HK-004 (step 12) precedes decode
+			"HK-009/codec/0",                      // decode (post-loop step 14b, P1-2)
 			"HK-011/client/0", "HK-011/request/0", // escape switch: forward order
-			"HK-004/client/0", "HK-004/request/0",
 		}, hr.order(), "SetReverseResponseHooks(false) flips HK-002/HK-011 to forward order (§6.4.2a)")
 	})
 
@@ -361,35 +368,39 @@ func TestMiddleware_HookOrderInvariant(t *testing.T) {
 		resp, err := r.
 			SetBody(map[string]any{"a": 1}).
 			SetResult(&target).
-			SetError(&errTarget). // 500 round decodes into the error slot (T-42)
+			SetError(&errTarget). // P1-2: the retried 500 round MUST NOT decode into this slot
 			Execute(http.MethodPost, "/order-invariant-retry")
 		require.NoError(t, err, "attempt 1 → 500 (retried), attempt 2 → 200")
 		require.True(t, resp.IsSuccess())
 		require.Equal(t, int32(2), trips.Load(), "exactly two attempts")
 
 		require.Equal(t, []string{
-			// Attempt 1: full chain, 500 → HK-004 true → OR early-exit
-			// skips the request-level predicate (T-08) → HK-005 fires.
+			// Attempt 1: per-attempt chain, 500 → HK-004 true → OR early-exit
+			// skips the request-level predicate (T-08) → HK-005 fires. NOTE the
+			// decode stage (HK-009/HK-011) is NO LONGER here: per hook spec
+			// §5.1.2 it runs once after the loop (step 14b), and HK-004 (step
+			// 12) is evaluated on the UNDECODED response (P1-2).
 			"HK-008/codec/0",
 			"HK-001/client/0", "HK-001/request/0",
 			"HK-010/client/0", "HK-010/request/0",
 			"RoundTrip/engine/0",
 			"HK-002/request/0", "HK-002/client/0",
-			"HK-009/codec/0",
-			"HK-011/request/0", "HK-011/client/0",
 			"HK-004/client/0",
 			"HK-005/client/0",
 			// Attempt 2: NO HK-008 — the encoded bodyBytes are replayed via
 			// GetBody without re-encoding or re-allocating (T-145). 200 →
-			// HK-004 false on both levels → done, no further HK-005.
+			// HK-004 false on both levels → loop exits, no further HK-005.
 			"HK-001/client/0", "HK-001/request/0",
 			"HK-010/client/0", "HK-010/request/0",
 			"RoundTrip/engine/0",
 			"HK-002/request/0", "HK-002/client/0",
+			"HK-004/client/0", "HK-004/request/0",
+			// Post-loop (once): decode of the FINAL 200 response, then HK-011
+			// in reverse order (§5.1.2 step 14b; §4.1.1 HK-011 idempotency —
+			// fires exactly once per logical request, never per attempt).
 			"HK-009/codec/0",
 			"HK-011/request/0", "HK-011/client/0",
-			"HK-004/client/0", "HK-004/request/0",
-		}, hr.order(), "every attempt re-runs the full chain (15-eco §2.4 invariant 1); [HK-005] fires between attempts")
+		}, hr.order(), "HK-004 (step 12) precedes the single post-loop decode/HK-011 (step 14b, P1-2); [HK-005] fires between attempts")
 
 		// HK-005 attempt semantics: 1-based count of completed attempts
 		// (hook spec §4.1.1, T-10: the single retry carries attempt=1).
@@ -1172,6 +1183,28 @@ func TestMiddleware_Execute_ErrorDecodeFailure(t *testing.T) {
 	require.Nil(t, resp.Error(), "on decode failure the engine resets the slot so Error() reads nil (response.go contract)")
 	require.True(t, trc.closed.Load(), "single-point close still owns the body (12-perf §3.1)")
 	require.Equal(t, int32(1), trc.closeCount.Load())
+}
+
+// TestMiddleware_DecodeFinalResponse_NilGuard covers the defensive guard arm of
+// decodeFinalResponse (P1-2): a nil *Response or a Response with no underlying
+// rawResponse returns nil without touching any decode state. The post-loop call
+// site in execute only reaches decode when err == nil (which implies a received
+// response), so this arm is unreachable through the public API; it is pinned
+// directly to keep the guard honest.
+func TestMiddleware_DecodeFinalResponse_NilGuard(t *testing.T) {
+	c := New()
+	r := c.R()
+
+	// resp with a nil rawResponse (engine-failure placeholder shape).
+	placeholder := newResponse(r, nil, nil, time.Time{}, nil)
+	require.NoError(t, c.decodeFinalResponse(context.Background(), r, placeholder),
+		"a response with no rawResponse decodes to nil (guard arm)")
+	require.False(t, placeholder.decoded, "the guard arm MUST NOT set decoded")
+	require.False(t, placeholder.decodeSkipped, "the guard arm MUST NOT set decodeSkipped")
+
+	// A nil *Response is equally safe.
+	require.NoError(t, c.decodeFinalResponse(context.Background(), r, nil),
+		"a nil *Response decodes to nil (guard arm)")
 }
 
 // TestMiddleware_BufferResponseBody_LimitAndCap extends the ContentLength

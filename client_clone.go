@@ -10,27 +10,41 @@ import (
 // differently configured children on top of shared defaults (12-perf §6.3
 // recommendation 7: high-QPS scenarios clone instead of rebuilding).
 //
-// Copy semantics (T-94):
+// Copy semantics (T-94, revised by the P0-1 fix):
 //
-//   - The underlying *http.Client is SHARED, so the clone reuses the same
-//     connection pool.
+//   - The clone gets its OWN *http.Client (a shallow copy of the parent's, so
+//     Jar/CheckRedirect/Timeout carry over). This is what lets each client's
+//     Build freeze its HK-007 decoration chain into its own httpClient without
+//     a clone's implicit Build re-decorating — and silently rewriting — the
+//     parent's already-frozen chain (the double-wrap + shared-write data race
+//     of P0-1). The clone's Transport is reset to the parent's UNDECORATED
+//     base, so the clone starts its own chain from the pristine base.
+//   - The connection pool still lives on the shared underlying *http.Transport
+//     (the undecorated base the clone's Transport points at), so the clone
+//     reuses the same pool: T-94's "shared *http.Client" is refined to "shared
+//     underlying Transport pool". When the parent has no explicit base
+//     (baseTransport nil), both fall back to http.DefaultTransport and share
+//     its pool.
 //   - All configuration values, the default headers/query parameters/cookies
 //     and the encoder/decoder registries are COPIED: setters, codec
 //     registration and (from M2 on) hook registration on the clone never
 //     affect the parent, and vice versa.
 //   - The lifecycle is fresh: the clone starts open even if the parent was
-//     closed, and closing either client does not affect the other.
+//     closed, and closing either client does not affect the other. The clone's
+//     buildOnce/built are also fresh (unconsumed), so the clone builds its own
+//     chain lazily on its first request.
 //
 // Clone belongs to the construction phase (A5): call it before issuing
 // requests on the clone, never concurrently with in-flight requests on the
 // source client.
 func (c *Client) Clone() *Client {
 	n := &Client{
-		baseURL:    c.baseURL,
-		name:       c.name,
-		debug:      c.debug,
-		httpClient: c.httpClient, // shared on purpose: one connection pool
-		logger:     c.logger,
+		baseURL: c.baseURL,
+		name:    c.name,
+		debug:   c.debug,
+		logger:  c.logger,
+		// httpClient is built below as the clone's OWN shallow copy (P0-1);
+		// it is deliberately not shared with the parent here.
 
 		totalTimeout:   c.totalTimeout,
 		requestTimeout: c.requestTimeout,
@@ -62,6 +76,12 @@ func (c *Client) Clone() *Client {
 		onAfterDecode:     slices.Clone(c.onAfterDecode),
 		transportWrappers: slices.Clone(c.transportWrappers),
 
+		// baseTransport is the UNDECORATED chain base (P0-1): the clone
+		// inherits the same pristine base pointer, so its own Build wraps the
+		// shared base (keeping the connection pool) instead of re-decorating
+		// the parent's frozen httpClient.Transport.
+		baseTransport: c.baseTransport,
+
 		reverseResponseHooks: c.reverseResponseHooks,
 		errorOnNon2xx:        c.errorOnNon2xx,
 		requestBodyLimit:     c.requestBodyLimit,
@@ -80,6 +100,20 @@ func (c *Client) Clone() *Client {
 		decoders: make(map[string]Decoder, len(c.decoders)),
 		// closed intentionally left at its zero value: the clone is open.
 	}
+
+	// Own *http.Client (P0-1): a shallow copy of the parent's, so Jar,
+	// CheckRedirect and Timeout carry over but the clone's Build freezes its
+	// HK-007 chain into its OWN httpClient — never writing through to the
+	// parent's (which would double-wrap and race the parent's in-flight
+	// requests). Transport is reset to the parent's UNDECORATED base
+	// (baseTransport, nil when no base was set explicitly), so the clone's
+	// implicit Build starts from the pristine base rather than re-decorating
+	// the parent's already-frozen chain. The connection pool lives on the
+	// shared *http.Transport that baseTransport points at, so pool sharing is
+	// preserved (T-94 "shared underlying Transport pool").
+	ownClient := *c.httpClient
+	ownClient.Transport = c.baseTransport
+	n.httpClient = &ownClient
 
 	// http.Header.Clone is nil-safe and copies the value slices, so later
 	// per-client mutations cannot write through (util.go mergeHeaders

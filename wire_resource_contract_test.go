@@ -451,8 +451,8 @@ func TestEncoder_NotFound_CodecError(t *testing.T) {
 // the engine MUST NOT recompute or overwrite it after the hook ran. This is
 // the virtual-host capability (Host field decoupled from URL.Host) that the
 // resty chain API deliberately does not cover; the SSRF re-check guards
-// URL.Host only (§7.1), so the default SetAllowHostOverride(false) does not
-// block it.
+// URL.Host only (§7.1), so the default SetAllowHostOverride(true) — and the
+// armed false gate alike — does not block a Host-field (not URL.Host) rewrite.
 func TestRequestBuilt_WireMutationTakesEffect(t *testing.T) {
 	var mu sync.Mutex
 	var gotHost, gotPath string
@@ -464,7 +464,7 @@ func TestRequestBuilt_WireMutationTakesEffect(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	c := newTestClient(t, srv) // SetAllowHostOverride defaults to false
+	c := newTestClient(t, srv) // SetAllowHostOverride defaults to true (D-37); a Host-field rewrite is legal either way
 	c.OnRequestBuilt(func(_ context.Context, httpReq *http.Request) error {
 		httpReq.Host = "virtual.t44.example" // §3.2.4: httpReq.Host is writable ✅
 		return nil

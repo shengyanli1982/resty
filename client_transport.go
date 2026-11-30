@@ -11,6 +11,23 @@ import (
 // already exposes are passed through without a second abstraction), the
 // HK-007 WrapTransport registration and the Build freeze.
 
+// rejectFrozenSetter enforces the Build freeze for the CFG-002 transport
+// setters (hook spec §6.5.5: "首次 Do() 后调用任一 CFG-002 setter MUST 记录
+// c.err 并在下次 Do() 返回该 error + logr.Error()；MUST NOT panic，MUST NOT
+// 静默忽略"). It reports whether the caller MUST abort the mutation because
+// the chain is already frozen: when true, the rejection has been recorded on
+// the deferred configuration error channel (c.err, sticky) and logged via
+// logr.Error (both through recordDeferredError), exactly like the WrapTransport
+// post-freeze path (P1-3). The message wording matches WrapTransport's.
+func (c *Client) rejectFrozenSetter(setter string) bool {
+	if !c.built {
+		return false
+	}
+	c.recordDeferredError(errors.New(
+		"resty: " + setter + " after Build has no effect: the transport chain is already frozen; construct a new Client via Clone to change it"))
+	return true
+}
+
 // SetHTTPClient replaces the underlying *http.Client wholesale (CFG-002,
 // 11-api §2.2). resty's retry and three-layer timeout semantics stay in
 // force on the replaced client: they are enforced by the engine around each
@@ -21,10 +38,21 @@ import (
 //
 // Call it before Build (explicit or the implicit first-request build): Build
 // freezes the transport decoration chain into the httpClient present at that
-// moment, so a client injected afterwards does not carry the chain. Per A5
-// all configuration completes before the first request is issued.
+// moment, so a client injected afterwards does not carry the chain. After the
+// freeze the call is rejected on the deferred error channel and does NOT take
+// effect (hook spec §6.5.5, P1-3). Per A5 all configuration completes before
+// the first request is issued.
 func (c *Client) SetHTTPClient(hc *http.Client) *Client {
+	if c.rejectFrozenSetter("SetHTTPClient") {
+		return c
+	}
 	c.httpClient = hc
+	// Capture the injected client's transport as the undecorated chain base
+	// (P0-1): a later Build wraps THIS, never a re-read of the decorated
+	// httpClient.Transport, and a Clone copies it as the clone's pristine base.
+	if hc != nil {
+		c.baseTransport = hc.Transport
+	}
 	return c
 }
 
@@ -32,9 +60,17 @@ func (c *Client) SetHTTPClient(hc *http.Client) *Client {
 // through (F20 pass-through, T-167). It is the escape hatch for custom
 // transports such as HTTP/3 round trippers (F36). Build later uses this
 // transport as the base of the HK-007 decoration chain; passing nil restores
-// the http.DefaultTransport base semantics (10-arch §4.6).
+// the http.DefaultTransport base semantics (10-arch §4.6). After the freeze
+// the call is rejected on the deferred error channel and does NOT take effect
+// (hook spec §6.5.5, P1-3).
 func (c *Client) SetTransport(rt http.RoundTripper) *Client {
+	if c.rejectFrozenSetter("SetTransport") {
+		return c
+	}
 	c.httpClient.Transport = rt
+	// Record rt as the undecorated chain base (P0-1); nil clears it so
+	// buildTransport falls back to http.DefaultTransport (10-arch §4.6).
+	c.baseTransport = rt
 	return c
 }
 
@@ -45,11 +81,22 @@ func (c *Client) SetTransport(rt http.RoundTripper) *Client {
 // http.DefaultTransport itself is never mutated. When a custom
 // non-*http.Transport RoundTripper is installed (e.g. via SetTransport), that
 // transport owns its TLS configuration and cfg is ignored: setters never fail
-// (A7), validation and diagnostics are deferred to the execute path.
+// (A7), validation and diagnostics are deferred to the execute path. After the
+// freeze the call is rejected on the deferred error channel and does NOT take
+// effect (hook spec §6.5.5, P1-3).
 func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
+	if c.rejectFrozenSetter("SetTLSClientConfig") {
+		return c
+	}
 	switch t := c.httpClient.Transport.(type) {
 	case *http.Transport:
 		t.TLSClientConfig = cfg
+		// Keep baseTransport pointing at the same *http.Transport so a Clone
+		// carries the TLS config; only needed when no setter captured it yet
+		// (direct-field-injection path), otherwise it already equals t.
+		if c.baseTransport == nil {
+			c.baseTransport = t
+		}
 	case nil:
 		// http.DefaultTransport is an http.RoundTripper; the concrete
 		// *http.Transport exposes Clone. Clone deep-copies, so the global
@@ -57,6 +104,7 @@ func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
 		cloned := http.DefaultTransport.(*http.Transport).Clone()
 		cloned.TLSClientConfig = cfg
 		c.httpClient.Transport = cloned
+		c.baseTransport = cloned // the fresh clone is the undecorated base (P0-1)
 	}
 	return c
 }
@@ -64,8 +112,13 @@ func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
 // SetCheckRedirect sets the redirect policy of the underlying http.Client
 // (F20 pass-through, T-169). Dispatch always flows through http.Client.Do,
 // so the policy applies to every request and every retry attempt, on top of
-// the decorated transport chain (10-arch §7).
+// the decorated transport chain (10-arch §7). After the freeze the call is
+// rejected on the deferred error channel and does NOT take effect (hook spec
+// §6.5.5, P1-3).
 func (c *Client) SetCheckRedirect(f func(*http.Request, []*http.Request) error) *Client {
+	if c.rejectFrozenSetter("SetCheckRedirect") {
+		return c
+	}
 	c.httpClient.CheckRedirect = f
 	return c
 }
@@ -74,8 +127,12 @@ func (c *Client) SetCheckRedirect(f func(*http.Request, []*http.Request) error) 
 // pass-through, T-170); the jar then manages cookies across requests.
 // Dispatch always flows through http.Client.Do, so jar semantics keep
 // working above the decorated transport chain (T-169/T-170 share the same
-// guarantee).
+// guarantee). After the freeze the call is rejected on the deferred error
+// channel and does NOT take effect (hook spec §6.5.5, P1-3).
 func (c *Client) SetCookieJar(jar http.CookieJar) *Client {
+	if c.rejectFrozenSetter("SetCookieJar") {
+		return c
+	}
 	c.httpClient.Jar = jar
 	return c
 }
@@ -86,7 +143,10 @@ func (c *Client) SetCookieJar(jar http.CookieJar) *Client {
 // is outermost and sees every request first (T-165). Each wrapper MUST honor
 // the http.RoundTripper contract and MUST return a non-nil RoundTripper
 // (hook.go HK-007); a nil result is ignored and logged when the chain is
-// built.
+// built. A nil w is ignored with a V(1) log line, matching the nil policy of
+// the eight hook registration APIs (hook spec §6.1.1, client_hook.go) — it is
+// never appended, so buildTransport can never call a nil func and panic
+// (P1-1).
 //
 // Registration is construction-phase only (A5): after Build — whether called
 // explicitly or triggered implicitly by the first request — registration
@@ -98,12 +158,18 @@ func (c *Client) SetCookieJar(jar http.CookieJar) *Client {
 // be rolled back — derive a new Client via Clone and register there
 // (hook spec §6.4.4).
 func (c *Client) WrapTransport(w TransportWrapper) *Client {
-	if c.built {
+	if c.rejectFrozenSetter("WrapTransport") {
 		// The chain is frozen; the wrapper never joins it (T-86 negative
-		// assertion). Record + Error log + surface on the next Do()
-		// (hook spec §6.1.3, T-17).
-		c.recordDeferredError(errors.New(
-			"resty: WrapTransport after Build has no effect: the transport chain is already frozen; construct a new Client via Clone to change it"))
+		// assertion). rejectFrozenSetter already recorded the sticky c.err and
+		// emitted the logr.Error line (hook spec §6.1.3, T-17).
+		return c
+	}
+	if w == nil {
+		// P1-1: ignore + V(1) log, aligned with the eight hook registration
+		// APIs (client_hook.go logNilHook). Appending nil would make the first
+		// request panic inside buildTransport (nil func call) and — because the
+		// panic escapes the engine — corrupt the Build state machine.
+		c.logNilHook(HookIDWrapTransport)
 		return c
 	}
 	c.transportWrappers = append(c.transportWrappers, w)
@@ -138,8 +204,17 @@ func (c *Client) WrapTransport(w TransportWrapper) *Client {
 // returns nil.
 func (c *Client) Build() error {
 	c.buildOnce.Do(func() {
-		c.httpClient.Transport = c.buildTransport()
+		// P1-1②: set built BEFORE building the chain. Go's sync.Once treats a
+		// panicking f as done, so if a wrapper's construction ever panicked the
+		// old "build-then-set" order left built==false while the Once was
+		// already consumed — a permanent limbo where the D-27 freeze guard never
+		// arms and post-freeze registrations slip through. Setting built first
+		// guarantees the freeze is recorded no matter what buildTransport does.
+		// buildTransport reads the pristine baseTransport (P0-1), so this order
+		// does not affect chain correctness on the normal path. (The nil-wrapper
+		// panic source itself is removed by WrapTransport's nil guard, P1-1①.)
 		c.built = true
+		c.httpClient.Transport = c.buildTransport()
 		// The transport freeze is an operator-visible state change, logged
 		// at Info V=0 (13-obs §2.2: "关键状态变化（Client 关闭、Transport
 		// 固化）"). logr.Discard() (the New default) makes this a no-op.

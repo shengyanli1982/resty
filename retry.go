@@ -17,13 +17,17 @@ import (
 //     Retry-After preference and the retryTimeout wait cap, the cancellation
 //     guards (T-68/T-35), the HK-005 notification (notifyRetry), the
 //     GetBody-broken retry disable (hook spec §5.4.4) and the
-//     ErrRetryExhausted / ErrBodyStreamNoRetry sentinel semantics.
+//     ErrRetryExhausted / ErrBodyStreamNoRetry sentinel semantics. HK-004 is
+//     evaluated on the UNDECODED attempt response — the decode stage now runs
+//     once, after this loop returns, in execute's tail (hook spec §5.1.2 step
+//     12 precedes step 14b; P1-2) — so retry conditions observe nil
+//     Result()/Error() (§4.2.3 HK-004 row).
 //   - The attempt pipeline (runAttempt, provided by the caller) owns: the
-//     full per-attempt chain encode(HK-008) → HK-001 → build → HK-010 →
-//     RoundTrip → body buffering → HK-002 → decode(HK-009) → HK-011 plus the
-//     errorOnNon2xx decision — every attempt re-runs it completely
-//     (15-eco §2.4 invariant 1: auth refresh / signature recompute rely on
-//     this).
+//     per-attempt chain encode(HK-008) → HK-001 → build → HK-010 → RoundTrip
+//     → body buffering → HK-002 — every attempt re-runs it completely (15-eco
+//     §2.4 invariant 1: auth refresh / signature recompute rely on this). It
+//     does NOT decode, fire HK-011 or apply errorOnNon2xx: those run once in
+//     execute's tail after this loop exits (§5.1.2 step 14a/14b; P1-2).
 //   - HK-003 (notifyError) is fired by the caller on the final failure
 //     return value (hook spec §5.4.1: cleanup precedes notification); the
 //     error this loop returns is already final and wrapped (§7.4 rule 4).
@@ -39,14 +43,16 @@ import (
 //
 // runAttempt is invoked exactly once per attempt with a fresh child context
 // built by the loop (attempt value + withAttemptTimeout; a canceled context
-// is never reused, 11-api §8.3, 12-perf §3.3). It must run the complete
-// per-attempt pipeline and follow the execute return contract C-01: a
-// non-nil *Response always, a non-nil error only for engine-level failures
-// (non-2xx surfaces via resp.IsError unless errorOnNon2xx is enabled, in
-// which case the status error is returned as err). It must NOT apply the
-// timeout layers itself, NOT evaluate HK-004 and NOT fire HK-005 — those
-// belong to this loop. The loop maintains r.attempt (1-based) before each
-// call.
+// is never reused, 11-api §8.3, 12-perf §3.3). It must run the per-attempt
+// pipeline (encode → HK-001 → build → HK-010 → RoundTrip → buffer → HK-002)
+// and follow the execute return contract C-01: a non-nil *Response always, a
+// non-nil error only for engine-level failures. A non-2xx status is NOT an
+// engine error here — it surfaces via resp.IsError, and the errorOnNon2xx
+// status error is constructed post-loop in execute's tail (§5.1.2 step 14a),
+// never inside runAttempt. It must NOT apply the timeout layers itself, NOT
+// evaluate HK-004, NOT fire HK-005, and NOT decode / fire HK-011 — those
+// belong to this loop and to execute's post-loop tail (P1-2). The loop
+// maintains r.attempt (1-based) before each call.
 //
 // Per-attempt sequence (hook spec §5.1.2 steps 12–13, 15-eco §2.4):
 //

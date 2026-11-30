@@ -377,7 +377,10 @@ func TestPipelineShortCircuit_AfterResponse(t *testing.T) {
 func TestEventHookVoid_NoFlowImpact(t *testing.T) {
 	// run executes the shared scenario: a 500-only server, errorOnNon2xx,
 	// one retry with an always-true condition — so HK-005 fires between the
-	// attempts and HK-003 fires on the final exhausted error.
+	// attempts and HK-003 fires on the final error. Per hook spec §5.1.2 the
+	// errorOnNon2xx status error is built once in execute's tail AFTER the
+	// retry loop exits (step 14a, P1-2), so the final error is the status
+	// error (not a per-attempt or exhaustion-wrapped error).
 	run := func(t *testing.T, withPanickingEventHooks bool) (string, int, int32) {
 		t.Helper()
 		var hits atomic.Int32
@@ -413,7 +416,13 @@ func TestEventHookVoid_NoFlowImpact(t *testing.T) {
 	assert.Equal(t, ctrlStatus, testStatus, "panicking void event hooks MUST NOT change the response")
 	assert.Equal(t, ctrlHits, testHits)
 	assert.Equal(t, 500, ctrlStatus)
-	assert.Contains(t, ctrlErr, "retry attempts exhausted", "sanity: the control run exhausted the budget")
+	assert.Equal(t, int32(2), ctrlHits, "sanity: the control run spent the budget (1 attempt + 1 retry)")
+	// P1-2 (spec basis: hook spec §5.1.2 step 14a): with errorOnNon2xx the
+	// final error is the status error built post-loop, NOT the loop's
+	// ErrRetryExhausted wrap (the loop returned a nil engine error for the
+	// non-2xx response, so there was nothing to wrap).
+	assert.Contains(t, ctrlErr, "unexpected response status",
+		"sanity: the control run surfaced the post-loop errorOnNon2xx status error (§5.1.2 step 14a)")
 
 	t.Run("HK-011 panic is void", func(t *testing.T) {
 		srv := newTestServer(t, echoHandler(t))

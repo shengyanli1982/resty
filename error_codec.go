@@ -13,8 +13,11 @@ package resty
 //		// no encoder/decoder registered for codecErr.ContentType
 //	}
 //
-// Unwrap returns Err, so errors.Is keeps working through the chain (e.g.
-// errors.Is(err, resty.ErrCodecNotFound) holds for a registry miss).
+// Unwrap returns Err, so errors.Is keeps working through the chain: a
+// registry miss matches both the operation-specific sentinel
+// (resty.ErrEncoderNotFound for Op "encode", resty.ErrDecoderNotFound for Op
+// "decode") and, via the umbrella relationship in error.go, the generic
+// resty.ErrCodecNotFound.
 type CodecError struct {
 	// Op is the failed operation: "encode" or "decode".
 	Op string
@@ -27,8 +30,10 @@ type CodecError struct {
 	// Panicked is true when the error was produced by recovering from a
 	// panic inside codec code.
 	Panicked bool
-	// Err is the underlying error; it is ErrCodecNotFound (or the more
-	// specific ErrEncoderNotFound/ErrDecoderNotFound) on a registry miss.
+	// Err is the underlying error. On a registry miss it is the
+	// operation-specific ErrEncoderNotFound (Op "encode") or
+	// ErrDecoderNotFound (Op "decode"), both of which also match the generic
+	// ErrCodecNotFound through errors.Is (error.go umbrella).
 	Err error
 }
 

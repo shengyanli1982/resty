@@ -36,7 +36,7 @@ func releaseDefaultIdleConns() {
 // TestClient_New_Defaults is T-93: New() produces the documented defaults
 // (14-testing §3.2.1; 11-api §2.1: httpClient=&http.Client{},
 // logger=logr.Discard(), reverseResponseHooks=true, retryCount=0, built-in
-// JSON codec registered).
+// JSON codec registered; allowHostOverride=true per hook spec §7.1 / D-37).
 func TestClient_New_Defaults(t *testing.T) {
 	c := New()
 
@@ -45,6 +45,8 @@ func TestClient_New_Defaults(t *testing.T) {
 	assert.Equal(t, logr.Discard(), c.logger)
 	assert.True(t, c.reverseResponseHooks)
 	assert.Equal(t, 0, c.retryCount)
+	assert.True(t, c.allowHostOverride,
+		"hook spec §7.1 (D-37): SetAllowHostOverride defaults to true; the SSRF gate is opt-in")
 	// "encoders 含 application/json" (T-93); the built-in JSON Codec covers
 	// both directions per 11-api §2.1 ("内建 JSON Codec 已注册").
 	assert.Contains(t, c.encoders, "application/json")

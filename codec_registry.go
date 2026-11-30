@@ -27,9 +27,11 @@ func codecKey(contentType string) (key string, ok bool) {
 // with mime.ParseMediaType, lowercased, and matched exactly against the
 // registry keys. An unparsable contentType or a registry miss returns a
 // nil Encoder and *CodecError{Op: "encode", NotFound: true} wrapping
-// ErrCodecNotFound, so the request pipeline short-circuits; silent
-// degradation is forbidden. ContentType carries the normalized lookup key,
-// or the raw input when parsing failed (debugging context).
+// ErrEncoderNotFound — which also matches the generic ErrCodecNotFound
+// through errors.Is (error.go umbrella) — so the request pipeline
+// short-circuits; silent degradation is forbidden. ContentType carries the
+// normalized lookup key, or the raw input when parsing failed (debugging
+// context).
 //
 // The lookup itself is allocation-free; mime.ParseMediaType allocates its
 // parameter map internally (stdlib behavior, document semantics take
@@ -47,7 +49,7 @@ func lookupEncoder(m map[string]Encoder, contentType string) (Encoder, *CodecErr
 		Op:          "encode",
 		ContentType: key,
 		NotFound:    true,
-		Err:         ErrCodecNotFound,
+		Err:         ErrEncoderNotFound,
 	}
 }
 
@@ -56,9 +58,11 @@ func lookupEncoder(m map[string]Encoder, contentType string) (Encoder, *CodecErr
 //
 // Routing follows 11-api-design §6 C1/C2/C4: same normalization as
 // lookupEncoder, but a miss returns *CodecError{Op: "decode",
-// NotFound: true} wrapping ErrCodecNotFound. Silently skipping the decode
-// step is forbidden (unlike go-resty v3's readAll fallback) so callers can
-// always distinguish "no decoder registered" from "decode failed".
+// NotFound: true} wrapping ErrDecoderNotFound — which also matches the
+// generic ErrCodecNotFound through errors.Is (error.go umbrella). Silently
+// skipping the decode step is forbidden (unlike go-resty v3's readAll
+// fallback) so callers can always distinguish "no decoder registered" from
+// "decode failed".
 func lookupDecoder(m map[string]Decoder, contentType string) (Decoder, *CodecError) {
 	key, ok := codecKey(contentType)
 	if ok {
@@ -72,6 +76,6 @@ func lookupDecoder(m map[string]Decoder, contentType string) (Decoder, *CodecErr
 		Op:          "decode",
 		ContentType: key,
 		NotFound:    true,
-		Err:         ErrCodecNotFound,
+		Err:         ErrDecoderNotFound,
 	}
 }

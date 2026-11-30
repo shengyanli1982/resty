@@ -441,9 +441,12 @@ func TestRetry_CtxCancelledDuringLoop_StopsAndCloses(t *testing.T) {
 }
 
 // TestRetry_DecoderSwitchOnContentTypeChange is T-69: round 1 answers
-// application/json (5xx), round 2 answers text/plain (2xx) → HK-009 MUST
-// select the decoder by each round's response Content-Type, and the final
-// Result() MUST be produced by round 2's decoder (hook spec §6.3.5, §4.1.1).
+// application/json (5xx), round 2 answers text/plain (2xx). Per hook spec
+// §5.1.2 step 14b (P1-2) the decode stage runs ONCE, after the retry loop
+// exits, on the FINAL response — so HK-009 selects the decoder by round 2's
+// (text/plain) Content-Type and the retried round 1 (application/json, 5xx) is
+// never decoded. The final Result() MUST be produced by round 2's decoder
+// (hook spec §6.3.5, §4.1.1).
 func TestRetry_DecoderSwitchOnContentTypeChange(t *testing.T) {
 	var hits atomic.Int32
 	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -490,9 +493,115 @@ func TestRetry_DecoderSwitchOnContentTypeChange(t *testing.T) {
 	assert.Equal(t, "decoded:plain-ok", out,
 		"the final Result() MUST be produced by round 2's (text/plain) decoder")
 	assert.Equal(t, int32(1), textCalls.Load(),
-		"HK-009 selected the decoder by round 2's Content-Type")
+		"HK-009 ran once on the final response, selecting the decoder by its (text/plain) Content-Type")
 	assert.Zero(t, jsonCalls.Load(),
-		"the retried 5xx round never reaches the decode step (§5.1.2 step 14b runs only when not retrying), and a non-2xx body would decode to the unbound Error() target anyway (T-42 skip rule)")
+		"P1-2 (§5.1.2 step 14b): decode runs once AFTER the loop on the final 200 response; the retried 5xx round (application/json) is never decoded, so the json decoder is never called")
+}
+
+// TestRetry_SetErrorNotPollutedByRetriedRounds is the P1-2 regression pinned
+// per the L5 spec-review re-review guidance ("补钉住测试: SetError+重试交互").
+// Scenario (the report's computed evidence): SetResult + SetError bound,
+// SetRetryCount(2), server answers 500 / 500 / 200. Because the decode stage
+// now runs ONCE after the retry loop on the FINAL response (hook spec §5.1.2
+// step 14b, §4.1.1 HK-011 idempotency), the retried 5xx rounds MUST NOT be
+// decoded at all: the SetError target stays untouched (the old per-attempt
+// decode wrote {"code":500} into it and it survived the eventual success), the
+// JSON decoder is never invoked for the 5xx bodies, and the final 200 decodes
+// into SetResult exactly once. HK-011 fires exactly once for the logical
+// request.
+func TestRetry_SetErrorNotPollutedByRetriedRounds(t *testing.T) {
+	var hits atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		if n <= 2 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":500}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":200}`))
+	})
+
+	var jsonCalls atomic.Int32
+	var hk011Calls atomic.Int32
+	c := newTestClient(t, srv)
+	c.SetBackoffFunc(FixedBackoff(time.Millisecond)).
+		SetRetryCount(2).
+		AddRetryCondition(retry12RetryOn5xx).
+		SetDecoder("application/json", DecoderFunc(func(r io.Reader, v any) error {
+			jsonCalls.Add(1)
+			return json.NewDecoder(r).Decode(v)
+		})).
+		OnAfterDecode(func(context.Context, *Request, *Response, any, error) {
+			hk011Calls.Add(1)
+		})
+	t.Cleanup(retry12ReleaseIdleConns)
+
+	type payload struct {
+		Code int `json:"code"`
+	}
+	var result, errTarget payload
+	resp, err := c.R().SetResult(&result).SetError(&errTarget).Get("/")
+	require.NoError(t, err, "the final 200 response is a success")
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+	assert.Equal(t, int32(3), hits.Load(), "500/500/200 → three attempts")
+
+	// The core P1-2 assertions: the retried 5xx rounds were never decoded.
+	assert.Equal(t, payload{Code: 200}, result,
+		"the final 200 response decoded into SetResult exactly once")
+	assert.Equal(t, payload{}, errTarget,
+		"P1-2 (§5.1.2 step 14b): the retried 500 rounds MUST NOT pollute the SetError target — decode runs once on the final response only")
+	assert.Equal(t, int32(1), jsonCalls.Load(),
+		"HK-009 decoded exactly once (the final 200), never the two retried 5xx bodies")
+	assert.Equal(t, int32(1), hk011Calls.Load(),
+		"§4.1.1 HK-011 idempotency: OnAfterDecode fires exactly once per logical request, not per attempt")
+}
+
+// TestRetry_HK004_ObservesUndecodedResponse pins the P1-2 fix for the HK-004
+// slot exposure (the spec-review's computed evidence was "HK-004 observed
+// non-nil Result()/Error()"; hook spec §4.2.3 HK-004 row: Result()/Error() =
+// nil; §5.1.2 step 12 precedes step 14b). Because decode now runs once AFTER
+// the retry loop, an HK-004 condition evaluated inside the loop observes an
+// UNDECODED response: resp.Result()/resp.Error() read nil (the resp.decoded
+// gate of D-32 stays unset until the post-loop decode), even when SetResult is
+// bound and the response is a decodable 2xx. After Do returns, the post-loop
+// decode has populated the target.
+func TestRetry_HK004_ObservesUndecodedResponse(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"n":7}`))
+	})
+	c := newTestClient(t, srv)
+
+	var condCalls atomic.Int32
+	var resultInCond, errorInCond any = "unset", "unset"
+	c.AddRetryCondition(func(_ context.Context, _ *Request, resp *Response, _ error) bool {
+		condCalls.Add(1)
+		resultInCond = resp.Result() // MUST read nil: the post-loop decode has not run yet
+		errorInCond = resp.Error()
+		return false // no retry
+	})
+	t.Cleanup(retry12ReleaseIdleConns)
+
+	type payload struct {
+		N int `json:"n"`
+	}
+	var target payload
+	resp, err := c.R().SetResult(&target).Get("/")
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	assert.Equal(t, int32(1), condCalls.Load(), "HK-004 evaluated once")
+	assert.Nil(t, resultInCond,
+		"§4.2.3/§5.1.2 step 12: HK-004 observes the UNDECODED response — Result() is nil before the post-loop decode (P1-2)")
+	assert.Nil(t, errorInCond,
+		"§4.2.3: HK-004 observes nil Error() too (D-32 decoded gate unset until step 14b)")
+	assert.Equal(t, 7, target.N, "the post-loop decode still populates SetResult after the loop exits")
+	assert.NotNil(t, resp.Result(), "Result() is non-nil after Do returns (resp.decoded set by the post-loop decode)")
 }
 
 // TestRetry_BodyReplayViaGetBody is T-70: with a replayable body and two

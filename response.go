@@ -24,6 +24,15 @@ type Response struct {
 	rawResponse *http.Response // underlying response (Body closed in buffered mode)
 	body        []byte         // buffered response bytes (nil in streaming mode)
 	receivedAt  time.Time      // moment the response headers were received
+	// elapsed is the wall-clock duration of this attempt's RoundTrip — the
+	// http.Client.Do call, from just before dispatch until the response
+	// headers were received (receivedAt). The engine stamps it in
+	// middleware.go right after the round trip returns, before HK-002 fires,
+	// so OnAfterResponse hooks observe a settled value (hook spec §4.2.3
+	// "本轮 RoundTrip 耗时"). Body-buffering time is deliberately excluded
+	// (receivedAt contract). It stays 0 when the round trip produced no
+	// usable response (engine-level failure). Read via Elapsed().
+	elapsed time.Duration
 	// truncated reports that the buffered body was cut to the client's
 	// response body limit (hook spec §5.3, T-101; read via Truncated()).
 	truncated bool
@@ -177,6 +186,23 @@ func (resp *Response) ReceivedAt() time.Time {
 		return time.Time{}
 	}
 	return resp.receivedAt
+}
+
+// Elapsed returns the wall-clock duration of this attempt's RoundTrip — the
+// time the underlying http.Client.Do call took, measured from just before
+// dispatch until the response headers were received (hook spec §4.2.3
+// "本轮 RoundTrip 耗时"). Body-buffering time is NOT counted (receivedAt
+// contract). On a retried request it reflects the final attempt's round trip,
+// matching the per-attempt ReceivedAt/TraceInfo caliber. It returns 0 for a
+// nil Response (A2) and for engine-level failures where the round trip
+// produced no usable response. Elapsed is set by the engine before HK-002
+// OnAfterResponse fires, so latency-observing hooks (UC-02/UC-03) read a
+// settled value.
+func (resp *Response) Elapsed() time.Duration {
+	if resp == nil {
+		return 0
+	}
+	return resp.elapsed
 }
 
 // Result returns the decoded value of the object injected via

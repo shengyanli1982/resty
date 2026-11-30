@@ -594,7 +594,7 @@ func TestHostOverrideProtection(t *testing.T) {
 		})
 
 		c := newTestClient(t, srv)
-		c.SetAllowHostOverride(false) // §7.1: SSRF gate armed (default; explicit per spec row)
+		c.SetAllowHostOverride(false) // §7.1: SSRF gate armed explicitly (D-37 default is true; the gate MUST be opt-in-armed here)
 		c.OnBeforeRequest(func(_ context.Context, req *Request) error {
 			// The closest legal HK-001 mutation: setting a "Host" header.
 			// net/http excludes Header["Host"] from the wire request line

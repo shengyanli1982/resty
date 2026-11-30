@@ -117,25 +117,35 @@ func TestError_HookError_Fields(t *testing.T) {
 // a retry, the returned error MUST match errors.Is(err, ErrRetryExhausted)
 // and — per the %w wrap rule (11-api §7.4 rule 1) — keep the root cause
 // reachable.
+//
+// P1-2 revision (spec basis: hook spec §5.1.2 step 14a + retry.go step 12
+// cap): the ErrRetryExhausted wrap covers LOOP-generated engine errors. The
+// SetErrorOnNon2xx status error is now built once in execute's tail AFTER the
+// retry loop exits (§5.1.2 step 14a), so it is no longer a loop error and is
+// not wrapped here — the previous mechanism (errorOnNon2xx + always-true
+// condition) therefore could not exercise the wrap any more. T-156 keeps its
+// intent (exhaustion ⇒ ErrRetryExhausted + reachable root cause) by driving
+// the exhaustion with a transport-level engine failure, the error class the
+// wrap actually applies to. (T-98/T-99 still pin the errorOnNon2xx status
+// error itself; the post-loop placement is pinned by TestEventHookVoid and the
+// §5.1.2 order tests.)
 func TestError_ErrRetryExhausted_Wrapped(t *testing.T) {
 	var hits atomic.Int32
-	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+	rootErr := errors.New("t156-transport-failure")
+	c := New()
+	c.SetTransport(roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		hits.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	})
-
-	c := newTestClient(t, srv)
-	c.SetErrorOnNon2xx(true).
-		SetRetryCount(1).
+		return nil, rootErr // synthetic transport: no real conn, no idle cleanup
+	}))
+	c.SetRetryCount(1).
 		SetBackoffFunc(FixedBackoff(time.Millisecond)).
 		AddRetryCondition(func(context.Context, *Request, *Response, error) bool { return true })
-	errcReleaseIdleConns(t)
 
-	_, err := c.R().Get("/")
+	_, err := c.R().Get("http://t156.invalid/probe")
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrRetryExhausted, "retry exhaustion MUST match ErrRetryExhausted (T-156)")
-	require.Contains(t, err.Error(), "unexpected response status",
-		"the root-cause status error stays reachable through the wrap chain (11-api §7.4 rule 1)")
+	require.ErrorIs(t, err, rootErr,
+		"the root-cause transport error stays reachable through the wrap chain (11-api §7.4 rule 1)")
 	require.Equal(t, int32(2), hits.Load(), "1 initial attempt + 1 retry = 2 attempts (T-09 budget semantics)")
 }
 
@@ -390,7 +400,8 @@ func TestDecoder_UnknownContentType_CodecError(t *testing.T) {
 	require.Equal(t, "application/x-unknown", codecErr.ContentType, "ContentType carries the normalized lookup key")
 	require.True(t, codecErr.NotFound, "registry AND built-in fallback missed (T-74)")
 	require.False(t, codecErr.Panicked)
-	require.ErrorIs(t, err, ErrCodecNotFound)
+	require.ErrorIs(t, err, ErrDecoderNotFound, "a decode miss carries the specific ErrDecoderNotFound sentinel")
+	require.ErrorIs(t, err, ErrCodecNotFound, "the specific sentinel also matches the ErrCodecNotFound umbrella")
 
 	require.Equal(t, 1, onErrCalls, "HK-003 MUST fire (§4.3.3 HK-009 row)")
 	require.NotNil(t, onErrResp, "HK-003 observes the response that was received")

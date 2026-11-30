@@ -37,18 +37,47 @@ func TestError_Sentinel_Messages(t *testing.T) {
 }
 
 // TestError_Sentinel_Distinct verifies errors.Is discriminates the sentinels:
-// each matches itself and none matches another, so callers can safely branch
-// on a specific sentinel.
+// each matches itself and none matches another, EXCEPT the codec-miss
+// hierarchy — the operation-specific ErrEncoderNotFound / ErrDecoderNotFound
+// deliberately match the generic ErrCodecNotFound umbrella (one-directional:
+// the generic never matches a specific one), so callers can branch at either
+// granularity (11-api §7.2; error.go codecMissError.Is).
 func TestError_Sentinel_Distinct(t *testing.T) {
+	// codecMissChildren are the operation-specific sentinels that sit under
+	// the generic ErrCodecNotFound umbrella.
+	codecMissChildren := map[error]bool{
+		ErrEncoderNotFound: true,
+		ErrDecoderNotFound: true,
+	}
+	// isUmbrellaHit reports whether a (specific codec miss) is expected to
+	// match b (the generic umbrella sentinel).
+	isUmbrellaHit := func(a, b error) bool {
+		return b == ErrCodecNotFound && codecMissChildren[a]
+	}
+
 	for i, a := range allSentinels {
 		require.ErrorIs(t, a.err, a.err, "sentinel must match itself")
 		for j, b := range allSentinels {
 			if i == j {
 				continue
 			}
+			if isUmbrellaHit(a.err, b.err) {
+				require.ErrorIs(t, a.err, b.err,
+					"a specific codec-miss sentinel must match the ErrCodecNotFound umbrella")
+				continue
+			}
 			require.NotErrorIs(t, a.err, b.err, "distinct sentinels must not match")
 		}
 	}
+
+	// The umbrella relationship is one-directional: the generic
+	// ErrCodecNotFound does NOT match a specific operation sentinel (a generic
+	// codec miss carries no encode/decode side information), and the two
+	// specific sentinels stay mutually exclusive.
+	require.NotErrorIs(t, ErrCodecNotFound, ErrEncoderNotFound)
+	require.NotErrorIs(t, ErrCodecNotFound, ErrDecoderNotFound)
+	require.NotErrorIs(t, ErrEncoderNotFound, ErrDecoderNotFound)
+	require.NotErrorIs(t, ErrDecoderNotFound, ErrEncoderNotFound)
 }
 
 // TestError_CodecError_Fields is T-155 (14-testing §3.2.6; 11-api §7.3): a

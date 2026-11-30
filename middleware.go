@@ -18,24 +18,34 @@ import (
 	"github.com/go-logr/logr"
 )
 
-// This file is the request orchestration engine (10-arch §7 data flow):
+// This file is the request orchestration engine (10-arch §7 data flow). The
+// per-attempt pipeline (runAttempt, inside the retry loop) is:
 // encode → HK-001 → build *http.Request (header merge) → HK-010 → host
-// re-check → RoundTrip → buffer body with a single deferred close → HK-002
-// → decode → HK-011, wrapped by the retry loop (retry.go executeWithRetry,
-// which owns the attempt counter, the per-attempt contexts, the HK-004
-// decision and the HK-005 notification) on top of the frozen transport
-// decoration chain (client_transport.go Build). The step order is a design
-// invariant (roadmap §9.13: encode (HK-008) → HK-001 → HK-010 → RoundTrip
-// → HK-002 → decode (HK-009) → HK-011 → HK-004 → [HK-005]; hook spec
-// §5.1.2 steps 6–14) and MUST NOT be rearranged: HK-001 operates on the
-// resty *Request BEFORE the wire request is built, so its mutations
-// (SetHeader, SetBody, cookies, ...) are reflected in the build product
-// (§3.2.1). Observability (M3-05, 13-obs) is wired into this flow: the
-// metrics gauge pair and the start clock at the execute entry, TraceInfo
-// injection before the build and its snapshot after buffering, the debug
-// request/curl and response dumps around RoundTrip, and RecordRequest plus
-// the final Error/V(1) log lines at the execute exit — every site gated by
-// a nil/bool/Enabled check so the default path stays at the B1 budget.
+// re-check → RoundTrip → buffer body with a single deferred close → HK-002.
+// The retry loop (retry.go executeWithRetry) owns the attempt counter, the
+// per-attempt contexts, the HK-004 decision (step 12) and the HK-005
+// notification, on top of the frozen transport decoration chain
+// (client_transport.go Build). AFTER the loop exits, execute's tail runs the
+// final-response steps once: the SetErrorOnNon2xx status decision (step 14a),
+// then decode (HK-009) → HK-011 (step 14b), then HK-003 on any final error.
+//
+// The step order is a design invariant and MUST NOT be rearranged. The SSOT is
+// hook spec §5.1.2 (steps 6–14): HK-001 operates on the resty *Request BEFORE
+// the wire request is built, so its mutations (SetHeader, SetBody, cookies,
+// ...) are reflected in the build product (§3.2.1); and HK-004 (step 12) is
+// evaluated on the UNDECODED response BEFORE decode (step 14b), so decode and
+// HK-011 run exactly once per logical request, after the loop, never per
+// attempt (§4.1.1 HK-011 idempotency; P1-2). NOTE: roadmap §9.13 lists an
+// older "decode → HK-011 → HK-004" order that conflicts with the hook spec;
+// per the P1-2 ruling the hook spec (Hook-contract authority) prevails, so
+// HK-004 precedes the post-loop decode here.
+//
+// Observability (M3-05, 13-obs) is wired into this flow: the metrics gauge
+// pair and the start clock at the execute entry, TraceInfo injection before
+// the build and its snapshot after buffering, the debug request/curl and
+// response dumps around RoundTrip, and RecordRequest plus the final Error/V(1)
+// log lines at the execute exit — every site gated by a nil/bool/Enabled check
+// so the default path stays at the B1 budget.
 
 const (
 	// defaultBodyContentType routes a pending body whose request declares no
@@ -158,14 +168,15 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	ctx, cancelTotal := withTotalTimeout(ctx, c)
 	defer cancelTotal()
 
-	// runAttempt is the complete single-attempt pipeline (10-arch §7). The
-	// step order is the roadmap §9.13 invariant — encode(HK-008) → HK-001 →
-	// HK-010 → RoundTrip → HK-002 → decode(HK-009) → HK-011 — plus the
-	// errorOnNon2xx decision; every attempt re-runs it in full (15-eco §2.4
-	// invariant 1: auth refresh / signature recompute rely on this). The
-	// loop passes the fresh per-attempt context in; runAttempt MUST NOT
-	// layer timeouts, evaluate HK-004 or fire HK-005 itself (retry.go
-	// contract).
+	// runAttempt is the single-attempt pipeline (10-arch §7). Per hook spec
+	// §5.1.2 the per-attempt chain is encode(HK-008) → HK-001 → HK-010 →
+	// RoundTrip → buffer → HK-002; every attempt re-runs it in full (15-eco
+	// §2.4 invariant 1: auth refresh / signature recompute rely on this). The
+	// decode stage (HK-009), HK-011 and the errorOnNon2xx decision are NOT
+	// here — they run once in execute's tail after the loop exits (§5.1.2 step
+	// 14a/14b; P1-2). The loop passes the fresh per-attempt context in;
+	// runAttempt MUST NOT layer timeouts, evaluate HK-004, fire HK-005, decode
+	// or apply errorOnNon2xx itself (retry.go / execute contract).
 	runAttempt := func(ctx context.Context) (*Response, error) {
 		// === Encoding stage (HK-008): r.body → r.bodyBytes ===
 		if err := r.encodeBody(ctx); err != nil {
@@ -318,16 +329,16 @@ func (r *Request) execute(method, url string) (*Response, error) {
 		r.rawRequest = httpReq
 
 		// === SSRF gate arming (hook spec §5.1.2 step 9, §7.1): with
-		// SetAllowHostOverride(false) — the default — the engine re-checks
-		// after HK-010 ran and before RoundTrip that the final host did not
-		// deviate from the original target. The baseline is captured here,
-		// before HK-010 — the only hook point that sees the wire URL — gets
-		// the request (HK-001 already ran, before the build, and never sees
-		// httpReq). The gate requires a registered hook (hasAnyHook): with
-		// zero hooks nothing can rewrite the URL, so the zero-hook hot path
-		// skips the check entirely (G-08, 12-perf §5.1). When
-		// SetAllowHostOverride(true) the re-check is skipped and hook
-		// rewrites are honored (§7.1).
+		// SetAllowHostOverride(false) — opt-in, the default is true (D-37,
+		// hook spec §7.1 "默认 true") — the engine re-checks after HK-010 ran
+		// and before RoundTrip that the final host did not deviate from the
+		// original target. The baseline is captured here, before HK-010 — the
+		// only hook point that sees the wire URL — gets the request (HK-001
+		// already ran, before the build, and never sees httpReq). The gate
+		// requires a registered hook (hasAnyHook): with zero hooks nothing can
+		// rewrite the URL, so the zero-hook hot path skips the check entirely
+		// (G-08, 12-perf §5.1). With the default SetAllowHostOverride(true)
+		// the re-check is skipped and hook rewrites are honored (§7.1).
 		recheckHost := !c.allowHostOverride && hasAnyHook(c, r)
 		var originalHost string
 		if recheckHost {
@@ -401,10 +412,19 @@ func (r *Request) execute(method, url string) (*Response, error) {
 		// Dispatch always goes through httpClient.Do so that redirect and
 		// cookie-jar semantics apply (10-arch §7: transport layer →
 		// http.Client.Do) on top of the HK-007 chain frozen by Build.
+		// roundTripStart brackets the Do call so Response.Elapsed() can report
+		// the per-attempt RoundTrip duration (hook spec §4.2.3). time.Now
+		// carries a monotonic reading, so the elapsed subtraction further
+		// below is immune to wall-clock adjustments and allocates nothing
+		// (G-08: no B1/B3 alloc delta).
+		roundTripStart := time.Now()
 		rawResp, err := c.httpClient.Do(httpReq)
 		// receivedAt is stamped when the round trip returns, so body buffering
-		// time is not counted (response.go newResponse contract).
-		receivedAt := time.Now().UTC()
+		// time is not counted (response.go newResponse contract). receivedNow
+		// keeps the monotonic reading for the elapsed subtraction; receivedAt
+		// is its UTC wall-clock form stored on the Response.
+		receivedNow := time.Now()
+		receivedAt := receivedNow.UTC()
 		if err != nil {
 			// Engine-level failure: no usable response (contract C-01). net/http
 			// guarantees any body on this path is already closed, so no cleanup
@@ -446,6 +466,11 @@ func (r *Request) execute(method, url string) (*Response, error) {
 		// resp.Truncated() == true", T-101); false in streaming mode where
 		// nothing is buffered.
 		resp.truncated = truncated
+		// RoundTrip duration for Response.Elapsed() (hook spec §4.2.3),
+		// measured from the monotonic readings bracketing httpClient.Do. Set
+		// before HK-002 fires so OnAfterResponse hooks observe a settled
+		// value (UC-02/UC-03 latency observation).
+		resp.elapsed = receivedNow.Sub(roundTripStart)
 
 		// === TraceInfo snapshot (M3-05, 13-obs §4.5 timing guarantees):
 		// taken after RoundTrip returned and the body was buffered, and
@@ -486,111 +511,55 @@ func (r *Request) execute(method, url string) (*Response, error) {
 			return resp, err
 		}
 
-		// An HK-002 hook may have replaced the buffered body via
-		// SetBodyOverride (decryption, decompression, ...): the decode stage
-		// MUST consume the override, never the stale pre-hook buffer (hook
-		// spec §3.2.2, §4.1.1 HK-002 "SetBodyOverride MUST 影响 HK-009 的
-		// 解码输入").
-		body = resp.body
-
-		// === Decoding stage (HK-009) ===
-		// Decoding runs only when a decode target is set (11-api §4.2/§4.3);
-		// a missing decoder or a codec failure short-circuits as *CodecError —
-		// a registry miss is never skipped silently (C4). The engine DOES
-		// skip decoding (without error, flagged via resp.decodeSkipped) when
-		// no target is bound, when the buffered body is empty (io.EOF noise
-		// avoidance) or in streaming mode (hook spec §4.1.1 HK-009 "未绑定
-		// 目标"/"空 Body", §6.3.5); HK-011 MUST NOT fire on a skipped decode
-		// (§4.1.1 HK-011). On failure the engine resets the slot so
-		// Result()/Error() read nil (response.go GoDoc contract).
-		var decodeErr error
-		var decodeResult any
-		decoded := false
-		contentType := rawResp.Header.Get("Content-Type")
-		switch {
-		case r.doNotParseResponse:
-			// Streaming mode never decodes; both slots read nil.
-			r.result, r.error_ = nil, nil
-			resp.decodeSkipped = true
-		case len(body) == 0:
-			// Empty body: decoding is skipped (hook spec §4.1.1 HK-009
-			// "空 Body … 置 resp.DecodeSkipped = true"); the 2xx slot rule
-			// stays authoritative for Error().
-			if rawResp.StatusCode >= 200 && rawResp.StatusCode <= 299 {
-				r.error_ = nil
-			}
-			resp.decodeSkipped = true
-		case rawResp.StatusCode >= 200 && rawResp.StatusCode <= 299:
-			// Not an error response: Error() reads nil (response.go GoDoc).
-			r.error_ = nil
-			if r.result != nil {
-				decoded = true
-				if decodeErr = c.safeDecodeBody(ctx, r, contentType, body, r.result); decodeErr != nil {
-					r.result = nil
-				} else {
-					decodeResult = r.result
-					// Slot exposure gate (M2-16-BUG-1/D-32): the decode stage
-					// completed successfully, so Result()/Error() may now read
-					// the bound target. Set before HK-011 fires so the
-					// OnAfterDecode hooks observe the filled slots (11-api
-					// §4.6 HK-011). A failed decode leaves it unset and the
-					// slot nil'd above (T-75: partial data never exposed).
-					resp.decoded = true
-				}
-			} else {
-				resp.decodeSkipped = true // unbound target (hook spec §6.3.5)
-			}
-		default:
-			if r.error_ != nil {
-				decoded = true
-				if decodeErr = c.safeDecodeBody(ctx, r, contentType, body, r.error_); decodeErr != nil {
-					r.error_ = nil
-				} else {
-					decodeResult = r.error_
-					resp.decoded = true // see the 2xx branch (M2-16-BUG-1/D-32)
-				}
-			} else {
-				resp.decodeSkipped = true // unbound target (hook spec §6.3.5)
-			}
-		}
-
-		// === HK-011 OnAfterDecode: reverse order by default, five-parameter
-		// void event (hook spec appendix B.16) — fired only when a decode
-		// actually ran; a skipped decode (no target bound, empty body,
-		// streaming mode — resp.DecodeSkipped) MUST NOT trigger it. Success
-		// passes the decoded target with a nil error; failure passes nil
-		// with the *CodecError (hook.go AfterDecodeHook contract).
-		if decoded {
-			c.dispatchAfterDecodeHooks(ctx, r, resp, decodeResult, decodeErr)
-		}
-
-		if decodeErr != nil {
-			// Record the engine-level error on the Response (response.go
-			// contract: err carries codec/transport failures, never HTTP
-			// status errors). The cleanup defer already owns the body;
-			// HK-003 fires on the final failure exit of execute.
-			resp.err = decodeErr
-			return resp, decodeErr
-		}
-
-		// SetErrorOnNon2xx (T-98): a non-2xx status becomes an error return.
-		// The Response stays authoritative for the status itself (IsError); the
-		// error is not stored in Response.err (HTTP status errors are excluded
-		// there by the response.go contract). HK-003 fires only when this
-		// error survives the loop as the final result; HK-004 (loop-owned)
-		// may still retry this response.
-		if c.errorOnNon2xx && (rawResp.StatusCode < 200 || rawResp.StatusCode > 299) {
-			statusErr := errors.New("resty: unexpected response status: " + rawResp.Status)
-			return resp, statusErr
-		}
-
+		// The attempt pipeline ends here. Per hook spec §5.1.2 the decode stage
+		// (HK-009, step 14b), the HK-011 dispatch and the SetErrorOnNon2xx
+		// status-error decision (step 14a) all run ONCE, AFTER the retry loop
+		// exits, in execute's tail — never per attempt (P1-2 fix; §4.1.1 HK-011
+		// idempotency "重试轮次内不触发——解码仅在退出重试循环后执行"). HK-004
+		// (step 12, loop-owned) therefore evaluates this resp UNDECODED, so
+		// Result()/Error() read nil there (§4.2.3 HK-004 row; the resp.decoded
+		// gate of D-32 stays unset until the post-loop decode). The buffered
+		// body — including any HK-002 SetBodyOverride (§3.2.2) — travels on
+		// resp.body for the post-loop decode stage to consume.
 		return resp, nil
 	}
 
 	// === Retry loop (retry.go executeWithRetry): HK-004 decides, HK-005
 	// notifies, ErrRetryExhausted/ErrBodyStreamNoRetry sentinels and the
-	// backoff waits are all loop-owned (10-arch §4.8). ===
+	// backoff waits are all loop-owned (10-arch §4.8). The loop returns the
+	// final UNDECODED response plus any engine-level attempt error. ===
 	resp, err := c.executeWithRetry(ctx, r, runAttempt)
+
+	// === Post-loop final-response processing (hook spec §5.1.2 step 14) ===
+	// The decode stage (HK-009), HK-011 and the SetErrorOnNon2xx decision all
+	// run ONCE here, after the retry loop exits — never per attempt (P1-2 fix;
+	// §4.1.1 HK-011 idempotency, §5.1.2 step 12 precedes 14b). They are gated
+	// on err == nil: step 14's YES branch (a loop engine error) returns
+	// straight to HK-003 without decoding.
+
+	// Step 14a: SetErrorOnNon2xx — a non-2xx final status becomes an engine
+	// error, checked BEFORE the decode step (14b) so a status error short-
+	// circuits decoding (§5.1.2 step 14a). The Response stays authoritative
+	// for the status itself (IsError); the error is NOT stored in Response.err
+	// (HTTP status errors are excluded there by the response.go contract).
+	// This runs post-loop, so the statusErr is built after the retry budget is
+	// spent and is not itself subject to the loop's ErrRetryExhausted wrap
+	// (which only wraps loop-generated engine errors, retry.go step 12 cap).
+	if err == nil && c.errorOnNon2xx && resp.rawResponse != nil {
+		if sc := resp.rawResponse.StatusCode; sc < 200 || sc > 299 {
+			err = errors.New("resty: unexpected response status: " + resp.rawResponse.Status)
+		}
+	}
+
+	// Step 14b: decode (HK-009) + HK-011, exactly once on the final response.
+	// Skipped when a loop error or the step-14a status error is already set
+	// (§5.1.2: the YES branch and 14a both return before decoding). A decode
+	// failure returns *CodecError after firing HK-011(result=nil, err) inside
+	// decodeFinalResponse, matching step 14b's failure order.
+	if err == nil {
+		err = c.decodeFinalResponse(ctx, r, resp)
+	}
+
 	if err != nil {
 		// === HK-003 OnError: exactly once, on the final failure exit ===
 		// The error is already final and wrapped (11-api §7.4 rule 4 — e.g.
@@ -1017,6 +986,109 @@ func (c *Client) safeDecodeBody(ctx context.Context, req *Request, contentType s
 		}
 	}()
 	return c.decodeBody(contentType, body, v)
+}
+
+// decodeFinalResponse runs the HK-009 decode stage and the HK-011 dispatch
+// exactly ONCE on the final response, after the retry loop has exited (hook
+// spec §5.1.2 step 14b; P1-2 fix). It is the post-loop relocation of the
+// former per-attempt decode stage: moving it out of runAttempt is what makes
+// HK-011 fire once per logical request (§4.1.1 HK-011 idempotency "重试轮次内
+// 不触发——解码仅在退出重试循环后执行") and keeps HK-004 (evaluated inside the
+// loop) observing an UNDECODED response (§4.2.3 HK-004 row: Result()/Error()
+// read nil there — the resp.decoded gate of D-32 stays unset until here).
+//
+// Decoding runs only when a decode target is bound (11-api §4.2/§4.3); a
+// missing decoder or a codec failure surfaces as *CodecError (C4: a registry
+// miss is never skipped silently). The engine skips decoding — without error,
+// flagged via resp.decodeSkipped — when no target is bound, when the buffered
+// body is empty, or in streaming mode (§4.1.1 HK-009 "未绑定目标"/"空 Body",
+// §6.3.5); HK-011 MUST NOT fire on a skipped decode. On failure the slot is
+// reset so Result()/Error() read nil (response.go contract, T-75) and the
+// *CodecError is recorded on resp.err and returned (the caller then fires
+// HK-003, §5.1.2 step 14b failure order: HK-011 → HK-003 → return codecErr).
+//
+// The body consumed is resp.body, which already reflects any HK-002
+// SetBodyOverride (§3.2.2, §4.1.1 HK-002 "SetBodyOverride MUST 影响 HK-009 的
+// 解码输入"). ctx is execute's live total context (the per-attempt contexts are
+// already canceled when the loop returns); being a post-loop step, HK-011 is
+// not a per-attempt hook, so the attempt ctx value is intentionally not
+// re-injected here (zero extra allocation on the decode-target path, G-08).
+func (c *Client) decodeFinalResponse(ctx context.Context, r *Request, resp *Response) error {
+	if resp == nil || resp.rawResponse == nil {
+		return nil // no response to decode (engine-failure path; err already set)
+	}
+	raw := resp.rawResponse
+	body := resp.body
+
+	var decodeErr error
+	var decodeResult any
+	decoded := false
+	contentType := raw.Header.Get("Content-Type")
+	switch {
+	case r.doNotParseResponse:
+		// Streaming mode never decodes; both slots read nil.
+		r.result, r.error_ = nil, nil
+		resp.decodeSkipped = true
+	case len(body) == 0:
+		// Empty body: decoding is skipped (hook spec §4.1.1 HK-009
+		// "空 Body … 置 resp.DecodeSkipped = true"); the 2xx slot rule
+		// stays authoritative for Error().
+		if raw.StatusCode >= 200 && raw.StatusCode <= 299 {
+			r.error_ = nil
+		}
+		resp.decodeSkipped = true
+	case raw.StatusCode >= 200 && raw.StatusCode <= 299:
+		// Not an error response: Error() reads nil (response.go GoDoc).
+		r.error_ = nil
+		if r.result != nil {
+			decoded = true
+			if decodeErr = c.safeDecodeBody(ctx, r, contentType, body, r.result); decodeErr != nil {
+				r.result = nil
+			} else {
+				decodeResult = r.result
+				// Slot exposure gate (M2-16-BUG-1/D-32): the decode stage
+				// completed successfully, so Result()/Error() may now read
+				// the bound target. Set before HK-011 fires so the
+				// OnAfterDecode hooks observe the filled slots (11-api
+				// §4.6 HK-011). A failed decode leaves it unset and the
+				// slot nil'd above (T-75: partial data never exposed).
+				resp.decoded = true
+			}
+		} else {
+			resp.decodeSkipped = true // unbound target (hook spec §6.3.5)
+		}
+	default:
+		if r.error_ != nil {
+			decoded = true
+			if decodeErr = c.safeDecodeBody(ctx, r, contentType, body, r.error_); decodeErr != nil {
+				r.error_ = nil
+			} else {
+				decodeResult = r.error_
+				resp.decoded = true // see the 2xx branch (M2-16-BUG-1/D-32)
+			}
+		} else {
+			resp.decodeSkipped = true // unbound target (hook spec §6.3.5)
+		}
+	}
+
+	// HK-011 OnAfterDecode: reverse order by default, five-parameter void
+	// event (hook spec appendix B.16) — fired only when a decode actually ran;
+	// a skipped decode (resp.DecodeSkipped) MUST NOT trigger it. Success passes
+	// the decoded target with a nil error; failure passes nil with the
+	// *CodecError (hook.go AfterDecodeHook contract).
+	if decoded {
+		c.dispatchAfterDecodeHooks(ctx, r, resp, decodeResult, decodeErr)
+	}
+
+	if decodeErr != nil {
+		// Record the engine-level error on the Response (response.go contract:
+		// err carries codec/transport failures, never HTTP status errors). The
+		// cleanup defer already owns the body; HK-003 fires on the final
+		// failure exit of execute (§5.1.2 step 14b: HK-011 → HK-003 → return).
+		resp.err = decodeErr
+		return decodeErr
+	}
+	return nil
 }
 
 // === M3-05 observability helpers (13-obs §2/§3/§5) ===

@@ -274,3 +274,127 @@ func (r *Request) EnableTraceInfo() *Request {
 	r.enableTrace = true
 	return r
 }
+
+// ---------------------------------------------------------------------------
+// Read-only view getters (hook spec §4.2.2)
+//
+// These getters expose the *Request state to hooks (HK-001~HK-005) and to
+// callers, complementing the write-side setters above. Names and return types
+// follow the §4.2.2 matrix verbatim (G-06: the matrix is the contract); no
+// method outside the matrix is added (G-09 — GetUserData/SetUserData were
+// trimmed as v2 MAYBE). The map getters return the live request-owned
+// collection as a read-only view (not a copy), keeping the populated case
+// allocation-free (G-08) and matching the A4 contract (*Response).Header and
+// (*Response).Bytes already establish: callers and hooks MUST NOT mutate the
+// returned collection — use the setters instead. All getters are nil-safe: a
+// nil *Request yields the zero value instead of panicking, mirroring the
+// defensive Response getters (A2).
+// ---------------------------------------------------------------------------
+
+// Context returns the request context (hook spec §4.2.2, 11-api §3.4): the
+// context installed via SetContext, falling back to context.Background when
+// none was set so hooks always receive a usable non-nil context.
+//
+// This is the request's OWN context, distinct from the enriched ctx passed as
+// a hook's first argument (which additionally carries the request ID, attempt
+// number and logger per hook spec §4.2.1). Per the §4.2.1 convention hooks
+// SHOULD read cross-cutting values from the ctx argument and business data
+// from the *Request getters. Context returns context.Background() for a nil
+// *Request.
+func (r *Request) Context() context.Context {
+	if r == nil || r.ctx == nil {
+		return context.Background()
+	}
+	return r.ctx
+}
+
+// Method returns the HTTP method to be dispatched (e.g. "GET", "POST"), set by
+// Execute/Get/Post at the engine entry (hook spec §4.2.2). It returns "" for a
+// nil *Request or before the request has been dispatched.
+func (r *Request) Method() string {
+	if r == nil {
+		return ""
+	}
+	return r.method
+}
+
+// URL returns the request URL string passed to Execute/Get/Post (hook spec
+// §4.2.2). It is the resty-level URL as configured; a relative form is resolved
+// against the client base URL by the engine at build time, and the fully built
+// wire URL is available via RawRequest().URL once the request is built. It
+// returns "" for a nil *Request or before dispatch.
+func (r *Request) URL() string {
+	if r == nil {
+		return ""
+	}
+	return r.url
+}
+
+// Header returns the request headers as a read-only view (hook spec §4.2.2).
+// The returned http.Header is the live request-owned map, NOT a copy: callers
+// and hooks MUST NOT modify it (A4) and should use SetHeader/AddHeader instead.
+// When no header has been set a non-nil empty http.Header is returned so
+// lookups stay safe, mirroring (*Response).Header; the request's own map is
+// lazily initialized so this getter never mutates the request. Returns a
+// non-nil empty header for a nil *Request as well.
+func (r *Request) Header() http.Header {
+	if r == nil || r.header == nil {
+		return make(http.Header)
+	}
+	return r.header
+}
+
+// Body returns the encoded request body bytes (hook spec §4.2.2): the
+// representation produced by the engine's encode stage (HK-008), which runs at
+// the very start of every attempt, so the payload is already available when
+// HK-001 fires (UC-01 signature-over-body). The slice is a read-only view
+// owned by the request — callers and hooks MUST NOT modify it (A4). It returns
+// nil when the request carries no body, before the encode stage has run, or for
+// streaming/multipart bodies whose bytes are never materialized into a buffer
+// (they are sent from one-shot sources), and for a nil *Request.
+func (r *Request) Body() []byte {
+	if r == nil {
+		return nil
+	}
+	return r.bodyBytes
+}
+
+// QueryParams returns the URL query parameters as a read-only view (hook spec
+// §4.2.2). The returned url.Values is the live request-owned map, NOT a copy:
+// callers and hooks MUST NOT modify it (A4) and should use
+// SetQueryParam/AddQueryParam instead. When no query parameter has been set a
+// non-nil empty url.Values is returned so lookups stay safe, mirroring Header;
+// the request's own map is lazily initialized so this getter never mutates the
+// request. Returns a non-nil empty url.Values for a nil *Request as well.
+func (r *Request) QueryParams() url.Values {
+	if r == nil || r.queryParams == nil {
+		return make(url.Values)
+	}
+	return r.queryParams
+}
+
+// RawRequest returns the built native *http.Request (hook spec §4.2.2). It is
+// nil until the engine builds the wire request — which happens AFTER HK-001
+// OnBeforeRequest (so HK-001 observes nil) and before HK-010 — and stays
+// non-nil for HK-010/HK-002/HK-003/HK-004/HK-005 within the same attempt. The
+// engine resets it to nil at the start of each attempt, so on a retried request
+// it reflects the current attempt's wire request. The value is read-only (A4):
+// hooks needing to mutate the wire form MUST do so through HK-010
+// OnRequestBuilt. Returns nil for a nil *Request.
+func (r *Request) RawRequest() *http.Request {
+	if r == nil {
+		return nil
+	}
+	return r.rawRequest
+}
+
+// Attempt returns the current 1-based attempt number (hook spec §4.2.2): the
+// first attempt is 1, the first retry is 2, and so on — aligned with the
+// OnRetry (HK-005) attempt argument and with AttemptFromContext. It returns 0
+// before the engine has entered the attempt loop and for a nil *Request.
+func (r *Request) Attempt() int {
+	if r == nil {
+		return 0
+	}
+	return r.attempt
+}

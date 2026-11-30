@@ -384,3 +384,143 @@ func TestRequest_SetError_Decodes(t *testing.T) {
 	require.NotNil(t, resp.Error())
 	require.Same(t, &e, resp.Error(), "Error() MUST be the pointer passed to SetError, filled in place")
 }
+
+// ---------------------------------------------------------------------------
+// Read-only view getters (hook spec §4.2.2, P1-1)
+// ---------------------------------------------------------------------------
+
+// reqViewCtxKey is a private context key for TestRequest_View_DirectGetters.
+type reqViewCtxKey struct{}
+
+// TestRequest_View_DirectGetters covers the getters observable on a built (not
+// yet dispatched) *Request: Header, QueryParams and Context (hook spec
+// §4.2.2). Header/QueryParams return the live request-owned collection as a
+// read-only view; when unset they read non-nil empty (mirroring
+// (*Response).Header). Context returns the SetContext value, falling back to
+// context.Background() when none was set.
+func TestRequest_View_DirectGetters(t *testing.T) {
+	c := New()
+
+	// Header: read-only view reflects SetHeader/AddHeader.
+	r := c.R().SetHeader("X-Foo", "bar").AddHeader("X-Multi", "a").AddHeader("X-Multi", "b")
+	require.Equal(t, "bar", r.Header().Get("X-Foo"))
+	require.Equal(t, []string{"a", "b"}, r.Header().Values("X-Multi"))
+
+	// QueryParams: read-only view reflects SetQueryParam/AddQueryParam.
+	rq := c.R().SetQueryParam("page", "2").AddQueryParam("tag", "x").AddQueryParam("tag", "y")
+	require.Equal(t, "2", rq.QueryParams().Get("page"))
+	require.Equal(t, []string{"x", "y"}, rq.QueryParams()["tag"])
+
+	// Unset collections read non-nil empty (safe for lookups), and the getter
+	// never mutates the request (lazy-init stays nil).
+	empty := c.R()
+	require.NotNil(t, empty.Header())
+	require.Empty(t, empty.Header())
+	require.NotNil(t, empty.QueryParams())
+	require.Empty(t, empty.QueryParams())
+	require.Nil(t, empty.header, "Header() getter MUST NOT lazily initialize the request map")
+	require.Nil(t, empty.queryParams, "QueryParams() getter MUST NOT lazily initialize the request map")
+
+	// Context: SetContext value is returned verbatim.
+	ctx := context.WithValue(context.Background(), reqViewCtxKey{}, "v")
+	rc := c.R().SetContext(ctx)
+	require.Same(t, ctx, rc.Context())
+	require.Equal(t, "v", rc.Context().Value(reqViewCtxKey{}))
+
+	// Context falls back to context.Background() when unset (never nil).
+	require.Equal(t, context.Background(), empty.Context())
+}
+
+// TestRequest_View_NilRequest verifies every read-only view getter is nil-safe
+// (A2): a nil *Request returns the zero value of its type instead of
+// panicking, matching the defensive Response getters.
+func TestRequest_View_NilRequest(t *testing.T) {
+	var r *Request
+
+	require.NotNil(t, r.Context(), "nil *Request falls back to context.Background()")
+	require.Equal(t, context.Background(), r.Context())
+	require.Equal(t, "", r.Method())
+	require.Equal(t, "", r.URL())
+	require.NotNil(t, r.Header())
+	require.Empty(t, r.Header())
+	require.Nil(t, r.Body())
+	require.NotNil(t, r.QueryParams())
+	require.Empty(t, r.QueryParams())
+	require.Nil(t, r.RawRequest())
+	require.Equal(t, 0, r.Attempt())
+}
+
+// TestRequest_View_EngineState covers the getters whose values the engine
+// stamps during dispatch — Method, URL, Body, Attempt and RawRequest — observed
+// from inside HK-001 and HK-002 (hook spec §4.2.2). It pins two contract
+// facts: the encode stage runs before HK-001 so Body() is already populated
+// (UC-01 signature-over-body), and the wire request is NOT built until after
+// HK-001 so RawRequest() reads nil there and non-nil by HK-002.
+func TestRequest_View_EngineState(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	c := newReqTestClient(t, srv)
+
+	var (
+		hk001Method  string
+		hk001URL     string
+		hk001Attempt int
+		hk001BodyLen int
+		hk001RawNil  bool
+		hk002RawSet  bool
+		hk002Attempt int
+	)
+	c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+		hk001Method = req.Method()
+		hk001URL = req.URL()
+		hk001Attempt = req.Attempt()
+		hk001BodyLen = len(req.Body())
+		hk001RawNil = req.RawRequest() == nil
+		return nil
+	})
+	c.OnAfterResponse(func(_ context.Context, req *Request, _ *Response) error {
+		hk002RawSet = req.RawRequest() != nil
+		hk002Attempt = req.Attempt()
+		return nil
+	})
+
+	resp, err := c.R().SetBody(map[string]any{"k": "v"}).Post("/engine-state")
+	require.NoError(t, err)
+	require.True(t, resp.IsSuccess())
+
+	require.Equal(t, http.MethodPost, hk001Method, "Method() reflects the dispatched verb")
+	require.Equal(t, "/engine-state", hk001URL, "URL() reflects the resty-level request URL")
+	require.Equal(t, 1, hk001Attempt, "the first attempt is 1-based")
+	require.Greater(t, hk001BodyLen, 0, "Body() is encoded before HK-001 fires (UC-01 signature-over-body)")
+	require.True(t, hk001RawNil, "RawRequest() is nil during HK-001: the wire request is built afterward (§4.2.2)")
+	require.True(t, hk002RawSet, "RawRequest() is built by the time HK-002 fires")
+	require.Equal(t, 1, hk002Attempt)
+}
+
+// TestRequest_View_Attempt_PerRetry pins the per-attempt semantics of Attempt()
+// (hook spec §4.2.2): it is 1-based and increments across retries, observed
+// from HK-001 on each attempt (first attempt 1, first retry 2).
+func TestRequest_View_Attempt_PerRetry(t *testing.T) {
+	// Call 1 -> 500 (retryable); call 2 falls through to the default 200 OK.
+	fs := newFaultServer(t, func(w http.ResponseWriter, _ *http.Request) bool {
+		w.WriteHeader(http.StatusInternalServerError)
+		return true
+	})
+	c := newTestClient(t, fs.Server)
+	t.Cleanup(func() { http.DefaultTransport.(*http.Transport).CloseIdleConnections() })
+
+	var attempts []int
+	c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+		attempts = append(attempts, req.Attempt())
+		return nil
+	})
+	c.SetRetryCount(1).AddRetryCondition(func(_ context.Context, _ *Request, resp *Response, _ error) bool {
+		return resp != nil && resp.StatusCode() >= 500
+	})
+
+	resp, err := c.R().Get("/flaky")
+	require.NoError(t, err)
+	require.True(t, resp.IsSuccess())
+	require.Equal(t, []int{1, 2}, attempts, "Attempt() is 1-based and increments per retry (§4.2.2)")
+}

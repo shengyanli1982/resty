@@ -39,7 +39,9 @@ func TestCodec_CaseInsensitive(t *testing.T) {
 // TestCodec_NotFound_EncoderShortCircuit is T-124 (14-testing §3.2.3;
 // 11-api §6 C3): an unregistered request Content-Type must short-circuit
 // with *CodecError{Op:"encode", NotFound:true}; the Err field carries the
-// ErrCodecNotFound sentinel so errors.Is keeps working.
+// operation-specific ErrEncoderNotFound sentinel, which also matches the
+// generic ErrCodecNotFound umbrella so errors.Is keeps working at either
+// granularity (error.go codecMissError).
 func TestCodec_NotFound_EncoderShortCircuit(t *testing.T) {
 	c := New()
 
@@ -51,13 +53,17 @@ func TestCodec_NotFound_EncoderShortCircuit(t *testing.T) {
 	require.Equal(t, "text/csv", ce.ContentType)
 	require.True(t, ce.NotFound)
 	require.False(t, ce.Panicked)
-	require.ErrorIs(t, ce, ErrCodecNotFound, "Err field must wrap the ErrCodecNotFound sentinel")
+	require.ErrorIs(t, ce, ErrEncoderNotFound, "an encode miss must carry the specific ErrEncoderNotFound sentinel")
+	require.ErrorIs(t, ce, ErrCodecNotFound, "the specific sentinel must also match the ErrCodecNotFound umbrella")
+	require.NotErrorIs(t, ce, ErrDecoderNotFound, "an encode miss must not match the decoder sentinel")
 }
 
 // TestCodec_NotFound_DecoderShortCircuit is T-125 (14-testing §3.2.3;
 // 11-api §6 C4): an unregistered response Content-Type must short-circuit
 // with *CodecError{Op:"decode", NotFound:true} instead of silently skipping
-// the decode step.
+// the decode step; the Err field carries the operation-specific
+// ErrDecoderNotFound sentinel, which also matches the generic
+// ErrCodecNotFound umbrella (error.go codecMissError).
 func TestCodec_NotFound_DecoderShortCircuit(t *testing.T) {
 	c := New()
 
@@ -69,7 +75,9 @@ func TestCodec_NotFound_DecoderShortCircuit(t *testing.T) {
 	require.Equal(t, "text/csv", ce.ContentType)
 	require.True(t, ce.NotFound)
 	require.False(t, ce.Panicked)
-	require.ErrorIs(t, ce, ErrCodecNotFound, "Err field must wrap the ErrCodecNotFound sentinel")
+	require.ErrorIs(t, ce, ErrDecoderNotFound, "a decode miss must carry the specific ErrDecoderNotFound sentinel")
+	require.ErrorIs(t, ce, ErrCodecNotFound, "the specific sentinel must also match the ErrCodecNotFound umbrella")
+	require.NotErrorIs(t, ce, ErrEncoderNotFound, "a decode miss must not match the encoder sentinel")
 }
 
 // TestCodec_EncoderLookup_UnparsableContentType covers the parse-failure
@@ -100,7 +108,8 @@ func TestCodec_EncoderLookup_UnparsableContentType(t *testing.T) {
 				"a parse failure keeps the raw input as debugging context")
 			require.True(t, ce.NotFound)
 			require.False(t, ce.Panicked)
-			require.ErrorIs(t, ce, ErrCodecNotFound, "Err field must wrap the ErrCodecNotFound sentinel")
+			require.ErrorIs(t, ce, ErrEncoderNotFound, "an encode miss must carry the specific ErrEncoderNotFound sentinel")
+			require.ErrorIs(t, ce, ErrCodecNotFound, "the specific sentinel must also match the ErrCodecNotFound umbrella")
 		})
 	}
 }

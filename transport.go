@@ -16,8 +16,13 @@ func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // buildTransport resolves the RoundTripper that requests are dispatched
-// through (10-arch §4.6): the base is the underlying http.Client transport,
-// defaulting to http.DefaultTransport when none is configured, wrapped by
+// through (10-arch §4.6): the base is the client's UNDECORATED baseTransport
+// (P0-1 — captured by SetTransport/SetHTTPClient/SetTLSClientConfig, never
+// rewritten by Build), falling back to the underlying http.Client transport
+// for the direct-field-injection path and finally to http.DefaultTransport
+// when none is configured. Reading baseTransport instead of the (possibly
+// already decorated) httpClient.Transport is what keeps a Clone's implicit
+// Build from re-decorating the parent's frozen chain. The base is wrapped by
 // the registered HK-007 transport wrappers into the onion chain
 //
 //	wrapper[0](wrapper[1](...wrapper[N](base)))
@@ -30,7 +35,19 @@ func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 // untouched, so redirect and cookie-jar semantics keep working above the
 // chain (T-169/T-170).
 func (c *Client) buildTransport() http.RoundTripper {
-	base := c.httpClient.Transport
+	base := c.baseTransport
+	if base == nil {
+		// No explicit base captured: honor a directly-installed httpClient
+		// transport (the in-package test path assigns c.httpClient.Transport
+		// without going through a setter). This fallback is safe against the
+		// P0-1 double-wrap even for a baseTransport==nil client: buildTransport
+		// runs INSIDE Build's sync.Once and BEFORE the decorated result is
+		// written back to httpClient.Transport, so on the owning client this
+		// still reads the pristine base; and Clone sets the clone's
+		// httpClient.Transport to the parent's undecorated baseTransport (nil
+		// here), so the clone's own fallback likewise reads an undecorated base.
+		base = c.httpClient.Transport
+	}
 	if base == nil {
 		base = http.DefaultTransport
 	}
