@@ -956,3 +956,104 @@ func TestBeforeRequest_SetBodyReplacement_Reencoded(t *testing.T) {
 		assert.Equal(t, 1, errorCalls, "HK-003 fires exactly once")
 	})
 }
+
+// TestContextValues_AttemptOnPostLoopDecode is the N-1 regression (L5 recheck
+// report §二 N-1 → §五 fix_actions ③; hook spec §4.2.1: the attempt key is a
+// MUST key of every hook ctx). decodeFinalResponse runs post-loop on execute's
+// total ctx — the per-attempt contexts that carried ctxKeyAttempt are canceled
+// when the retry loop returns — so HK-011 read AttemptFromContext(ctx) == 0
+// after the P1-2 relocation. The fix re-injects the FINAL attempt value
+// (D-21-gated, decode-branch-only: the zero-hook path and a skipped decode
+// stay allocation-free, G-08) via withDecodeAttemptValue. Both decode
+// branches are pinned: the 2xx result slot and the non-2xx error slot.
+func TestContextValues_AttemptOnPostLoopDecode(t *testing.T) {
+	type n1Payload struct {
+		Code int `json:"code"`
+	}
+
+	t.Run("retry: HK-011 observes the FINAL attempt value", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError) // retried round
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":200}`))
+		})
+
+		c := newTestClient(t, srv).
+			SetRetryCount(1).
+			SetBackoffFunc(FixedBackoff(time.Millisecond)).
+			AddRetryCondition(func(context.Context, *Request, *Response, error) bool {
+				return true // 500 → one retry → 200 → post-loop decode
+			})
+		t.Cleanup(hcReleaseIdleConns)
+
+		var decodeCalls, ctxAttempt, reqAttempt int
+		var gotRequestID string
+		c.OnAfterDecode(func(ctx context.Context, req *Request, _ *Response, _ any, _ error) {
+			decodeCalls++
+			ctxAttempt = AttemptFromContext(ctx)
+			reqAttempt = req.Attempt()
+			gotRequestID = RequestIDFromContext(ctx)
+		})
+
+		var out n1Payload
+		resp, err := c.R().SetResult(&out).Get("/n1-retry")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+		require.Equal(t, 200, out.Code, "the final round decoded into the bound target")
+
+		assert.Equal(t, 1, decodeCalls, "HK-011 fires exactly once post-loop (P1-2 idempotency)")
+		assert.Equal(t, 2, ctxAttempt,
+			"§4.2.1/N-1: AttemptFromContext carries the FINAL attempt (was 0 before the fix)")
+		assert.Equal(t, ctxAttempt, reqAttempt,
+			"the ctx attempt key and Request.Attempt() agree on the final round")
+		assert.NotEmpty(t, gotRequestID,
+			"the total-ctx values (RequestID) survive alongside the re-injected attempt key")
+	})
+
+	t.Run("single attempt: HK-011 observes attempt 1", func(t *testing.T) {
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":200}`))
+		})
+		c := newTestClient(t, srv)
+		t.Cleanup(hcReleaseIdleConns)
+
+		ctxAttempt := -1
+		c.OnAfterDecode(func(ctx context.Context, _ *Request, _ *Response, _ any, _ error) {
+			ctxAttempt = AttemptFromContext(ctx)
+		})
+
+		var out n1Payload
+		_, err := c.R().SetResult(&out).Get("/n1-single")
+		require.NoError(t, err)
+		assert.Equal(t, 1, ctxAttempt,
+			"§4.2.1: the attempt key is 1-based (appendix F Q2 ruling) and post-loop reads the final value")
+	})
+
+	t.Run("error-slot decode on non-2xx: attempt key present", func(t *testing.T) {
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":500}`))
+		})
+		c := newTestClient(t, srv)
+		t.Cleanup(hcReleaseIdleConns)
+
+		ctxAttempt := -1
+		c.OnAfterDecode(func(ctx context.Context, _ *Request, _ *Response, _ any, _ error) {
+			ctxAttempt = AttemptFromContext(ctx)
+		})
+
+		var errOut n1Payload
+		resp, err := c.R().SetError(&errOut).Get("/n1-errslot")
+		require.NoError(t, err, "errorOnNon2xx disabled: a non-2xx response returns err == nil (T-99)")
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode())
+		require.Equal(t, 500, errOut.Code, "the error slot decoded on the non-2xx branch")
+		assert.Equal(t, 1, ctxAttempt,
+			"§4.2.1/N-1: the error-slot decode branch injects the attempt key too")
+	})
+}

@@ -37,13 +37,16 @@ type CodecError struct {
 	Err error
 }
 
-// Error implements the error interface. It renders the operation, the
-// content-type key and the underlying error, e.g.
-// `decode codec [application/xml]: resty: decoder not found for content type`.
+// Error implements the error interface. It renders the "resty: " package
+// prefix — shared with HookError and every sentinel so ALL engine-produced
+// errors are filterable by prefix in logs and error aggregation (P2-4) —
+// followed by the operation, the content-type key and the underlying error,
+// e.g.
+// `resty: decode codec [application/xml]: resty: decoder not found for content type`.
 // Per the design contract Err is always set when a *CodecError is
 // constructed, so no nil handling is performed here.
 func (e *CodecError) Error() string {
-	return e.Op + " codec [" + e.ContentType + "]: " + e.Err.Error()
+	return "resty: " + e.Op + " codec [" + e.ContentType + "]: " + e.Err.Error()
 }
 
 // Unwrap returns the underlying error, preserving the errors.Is/errors.As

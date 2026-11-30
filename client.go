@@ -331,8 +331,13 @@ func (c *Client) SetResponseBodyLimit(n int64) *Client {
 // SetTimeout sets the per-attempt request timeout (the requestTimeout layer
 // of 11-api §8.4). Every attempt runs under a fresh child context bounded by
 // this duration (wired by the engine via withAttemptTimeout, C-03). 0 means
-// no timeout (default).
+// no timeout (default). After the freeze the call is rejected on the deferred
+// error channel and does NOT take effect — SetTimeout is a CFG-002 member
+// (hook spec §6.5.5 MUST NOT silently ignore; P1-3).
 func (c *Client) SetTimeout(d time.Duration) *Client {
+	if c.rejectFrozenSetter("SetTimeout", frozenReasonConfig) {
+		return c
+	}
 	c.requestTimeout = d
 	return c
 }
@@ -340,16 +345,26 @@ func (c *Client) SetTimeout(d time.Duration) *Client {
 // SetTotalTimeout sets the timeout wrapping the whole logical request,
 // including all retry attempts and backoff waits (11-api §8.4). On expiry
 // all subsequent attempts fail through cascading context cancellation. 0
-// means no timeout (default).
+// means no timeout (default). After the freeze the call is rejected on the
+// deferred error channel and does NOT take effect (hook spec §6.5.5
+// construction-phase contract, P1-3).
 func (c *Client) SetTotalTimeout(d time.Duration) *Client {
+	if c.rejectFrozenSetter("SetTotalTimeout", frozenReasonConfig) {
+		return c
+	}
 	c.totalTimeout = d
 	return c
 }
 
 // SetRetryTimeout caps a single backoff wait between retry attempts,
 // preventing unbounded exponential growth (11-api §8.4). 0 means no cap
-// (default).
+// (default). After the freeze the call is rejected on the deferred error
+// channel and does NOT take effect (hook spec §6.5.5 construction-phase
+// contract, P1-3).
 func (c *Client) SetRetryTimeout(d time.Duration) *Client {
+	if c.rejectFrozenSetter("SetRetryTimeout", frozenReasonConfig) {
+		return c
+	}
 	c.retryTimeout = d
 	return c
 }
@@ -436,8 +451,14 @@ func (c *Client) composeWaitTimeBackoff() {
 // HK-002 OnAfterResponse and HK-011 OnAfterDecode (11-api §2.2, 10-arch
 // §8.3, hook spec §6.4.2a escape switch): true (default) runs them in
 // reverse registration order — onion symmetry with the forward pre-hooks —
-// and false switches to the forward registration order.
+// and false switches to the forward registration order. The switch is
+// construction-phase only: after the freeze the call is rejected on the
+// deferred error channel and does NOT take effect (hook spec §6.4.2a "固化后
+// 只读", P1-3).
 func (c *Client) SetReverseResponseHooks(reverse bool) *Client {
+	if c.rejectFrozenSetter("SetReverseResponseHooks", frozenReasonConfig) {
+		return c
+	}
 	c.reverseResponseHooks = reverse
 	return c
 }
@@ -447,8 +468,13 @@ func (c *Client) SetReverseResponseHooks(reverse bool) *Client {
 // registered retry conditions with early-exit after the first true result;
 // true forces every condition to be evaluated before the OR aggregate (full
 // observability for conditions with side-effect-free reporting, at the cost
-// of the extra evaluations).
+// of the extra evaluations). The switch is construction-phase only: after the
+// freeze the call is rejected on the deferred error channel and does NOT take
+// effect (hook spec §6.4.2a "固化后只读", P1-3).
 func (c *Client) SetRetryConditionExhaustive(exhaustive bool) *Client {
+	if c.rejectFrozenSetter("SetRetryConditionExhaustive", frozenReasonConfig) {
+		return c
+	}
 	c.retryConditionExhaustive = exhaustive
 	return c
 }
@@ -459,8 +485,13 @@ func (c *Client) SetRetryConditionExhaustive(exhaustive bool) *Client {
 // zero-value Logger (nil sink) is equally safe — all logging call sites
 // no-op on it (13-obs §2.1 zero-value safety). Per A7 the setter never
 // validates: like every configuration setter it belongs to the
-// construction phase (A5) and simply stores the value.
+// construction phase (A5) and simply stores the value. After the freeze the
+// call is rejected on the deferred error channel and does NOT take effect
+// (hook spec §6.6 applies the §6.5.5 freeze contract to CFG-003, P1-3).
 func (c *Client) SetLogger(l logr.Logger) *Client {
+	if c.rejectFrozenSetter("SetLogger", frozenReasonConfig) {
+		return c
+	}
 	c.logger = l
 	return c
 }
@@ -471,8 +502,14 @@ func (c *Client) SetLogger(l logr.Logger) *Client {
 // disables metrics recording entirely: every recording site nil-checks
 // the recorder before calling it, so the disabled path costs nothing
 // (13-obs design principle 1). Implementations MUST be concurrency-safe:
-// the engine invokes them from arbitrary request goroutines.
+// the engine invokes them from arbitrary request goroutines. After the
+// freeze the call is rejected on the deferred error channel and does NOT
+// take effect (hook spec §6.6 applies the §6.5.5 freeze contract to
+// CFG-001, P1-3).
 func (c *Client) SetMetricsRecorder(r MetricsRecorder) *Client {
+	if c.rejectFrozenSetter("SetMetricsRecorder", frozenReasonConfig) {
+		return c
+	}
 	c.metricsRecorder = r
 	return c
 }

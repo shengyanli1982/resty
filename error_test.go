@@ -83,7 +83,8 @@ func TestError_Sentinel_Distinct(t *testing.T) {
 // TestError_CodecError_Fields is T-155 (14-testing §3.2.6; 11-api §7.3): a
 // decoder registry miss must surface as *CodecError{Op:"decode",
 // ContentType:"text/csv", NotFound:true}, with Unwrap returning Err and
-// Error() rendering the operation, content-type key and underlying error.
+// Error() rendering the "resty: " package prefix (P2-4), the operation, the
+// content-type key and the underlying error.
 func TestError_CodecError_Fields(t *testing.T) {
 	c := New()
 
@@ -100,9 +101,14 @@ func TestError_CodecError_Fields(t *testing.T) {
 	// Unwrap returns Err verbatim (11-api §7.3).
 	require.Same(t, ce.Err, ce.Unwrap())
 
-	// Error() renders the structured context carried by the error.
+	// Error() renders the structured context carried by the error, led by the
+	// "resty: " package prefix shared with HookError and all sentinels (P2-4:
+	// every engine-produced error is filterable by prefix in logs/aggregation).
 	msg := ce.Error()
 	require.NotEmpty(t, msg)
+	require.EqualError(t, ce,
+		"resty: decode codec [text/csv]: resty: decoder not found for content type",
+		"P2-4: the CodecError rendering carries the resty: package prefix")
 	require.Contains(t, msg, ce.Op)
 	require.Contains(t, msg, ce.ContentType)
 	require.Contains(t, msg, ce.Err.Error())

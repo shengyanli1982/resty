@@ -337,3 +337,95 @@ func TestCovClient_ConvenienceVerbs(t *testing.T) {
 			"the wire method MUST match the shorthand (11-api §2.6)")
 	}
 }
+
+// TestClient_ConfigSettersFrozenAfterBuild is the client.go face of the P1-3
+// closure (L5 recheck report #4 NOT-CLOSED → fix_actions ①/②; hook spec
+// §6.5.5 — SetTimeout is a CFG-002 member named at spec L648/L1028 — plus
+// §6.6 for CFG-001/CFG-003 and §6.4.2a for the two escape switches): after
+// the Build freeze, calling ANY of the seven client.go configuration setters
+// MUST record the sticky deferred error (c.err) + logr.Error, MUST NOT take
+// effect, MUST NOT panic and MUST NOT be silently ignored; the next Do()
+// returns the recorded error. Mirrors TestTransport_SettersFrozenAfterBuild
+// (the five transport setters) and completes the 12-setter P1-3 evidence
+// list of the spec-review report.
+func TestClient_ConfigSettersFrozenAfterBuild(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	var hits atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	sink := &m211LogSink{}
+	rec := &metRecorder{}
+	c := newTestClient(t, srv)
+	// Construction-phase values the frozen state must keep after every
+	// rejected setter call below (the "配置未生效" assertion baseline).
+	c.SetTimeout(time.Minute).
+		SetTotalTimeout(2 * time.Minute).
+		SetRetryTimeout(3 * time.Minute).
+		SetMetricsRecorder(rec)
+	c.logger = logr.New(sink) // direct field: the sink must count the rejections
+
+	// Freeze the configuration via the implicit Build on the first request.
+	resp, err := c.R().Get("/freeze")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+	require.True(t, c.built, "the first request froze the configuration")
+	require.Equal(t, int32(1), hits.Load())
+
+	frozenLogger := c.logger
+
+	// SetTimeout — the CFG-002 member the hook spec names explicitly — leads
+	// the matrix: rejected, sticky c.err recorded, value untouched, logged.
+	assert.Same(t, c, c.SetTimeout(time.Millisecond),
+		"a rejected setter MUST keep chaining (A7)")
+	require.Error(t, c.err, "§6.5.5: post-Build SetTimeout MUST record c.err")
+	assert.Equal(t, time.Minute, c.requestTimeout,
+		"§6.5.5: the rejected SetTimeout MUST NOT rewrite the frozen value")
+	assert.Contains(t, c.err.Error(), "resty: SetTimeout after Build has no effect",
+		"the rejection message keeps the resty: <setter> house style")
+	assert.Contains(t, c.err.Error(), "the client configuration is frozen",
+		"the reason clause is generalized for the non-transport setters (P1-3 fix_actions ①)")
+	assert.Contains(t, c.err.Error(), "Clone",
+		"the remedy clause points at the §6.4.4 escape path")
+	assert.GreaterOrEqual(t, sink.countErrors(), 1,
+		"§6.5.5: the rejection MUST be logged via logr.Error")
+
+	// The next request returns the sticky deferred error and never hits the
+	// server (§6.5.5: "在下次 Do() 返回该 error", T-17).
+	_, err2 := c.R().Get("/after-freeze")
+	assert.ErrorIs(t, err2, c.err, "the next Do() returns the recorded error")
+	assert.Equal(t, int32(1), hits.Load(), "no request reaches the server after the rejection")
+
+	// The remaining six setters are equally frozen: each keeps chaining, is a
+	// no-op on its field, and every rejection logs (first-error-wins keeps
+	// c.err stable across the additional rejections, recordDeferredError).
+	firstErr := c.err
+	assert.Same(t, c, c.SetTotalTimeout(time.Millisecond))
+	assert.Same(t, c, c.SetRetryTimeout(time.Millisecond))
+	assert.Same(t, c, c.SetLogger(logr.Discard()))
+	assert.Same(t, c, c.SetMetricsRecorder(nil))
+	assert.Same(t, c, c.SetReverseResponseHooks(!c.reverseResponseHooks))
+	assert.Same(t, c, c.SetRetryConditionExhaustive(!c.retryConditionExhaustive))
+
+	assert.Equal(t, 2*time.Minute, c.totalTimeout,
+		"SetTotalTimeout is frozen (P1-3 evidence list)")
+	assert.Equal(t, 3*time.Minute, c.retryTimeout,
+		"SetRetryTimeout is frozen (P1-3 evidence list)")
+	assert.Equal(t, frozenLogger, c.logger,
+		"SetLogger is frozen (§6.6 applies the §6.5.5 contract to CFG-003)")
+	assert.Same(t, rec, c.metricsRecorder,
+		"SetMetricsRecorder is frozen (§6.6 applies the §6.5.5 contract to CFG-001)")
+	assert.True(t, c.reverseResponseHooks,
+		"SetReverseResponseHooks is frozen (§6.4.2a: 固化后只读; New default true)")
+	assert.False(t, c.retryConditionExhaustive,
+		"SetRetryConditionExhaustive is frozen (§6.4.2a: 固化后只读; default false)")
+	assert.Same(t, firstErr, c.err, "c.err stays the first recorded error (first-error-wins)")
+	assert.GreaterOrEqual(t, sink.countErrors(), 7,
+		"§6.5.5: every rejected setter logs (MUST NOT silently ignore)")
+
+	// Build reports the same sticky error (§6.5.5 deferred channel, T-17).
+	assert.ErrorIs(t, c.Build(), firstErr, "Build keeps returning the sticky error")
+}

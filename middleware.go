@@ -1010,9 +1010,12 @@ func (c *Client) safeDecodeBody(ctx context.Context, req *Request, contentType s
 // The body consumed is resp.body, which already reflects any HK-002
 // SetBodyOverride (§3.2.2, §4.1.1 HK-002 "SetBodyOverride MUST 影响 HK-009 的
 // 解码输入"). ctx is execute's live total context (the per-attempt contexts are
-// already canceled when the loop returns); being a post-loop step, HK-011 is
-// not a per-attempt hook, so the attempt ctx value is intentionally not
-// re-injected here (zero extra allocation on the decode-target path, G-08).
+// already canceled when the loop returns), which never carried the attempt
+// key — so each decode branch re-injects the FINAL attempt value via
+// withDecodeAttemptValue before HK-009/HK-011 run, restoring the §4.2.1
+// attempt-key contract post-loop (N-1). The injection is D-21-gated and
+// decode-branch-only: the zero-hook path and a skipped decode pay no
+// allocation (G-08).
 func (c *Client) decodeFinalResponse(ctx context.Context, r *Request, resp *Response) error {
 	if resp == nil || resp.rawResponse == nil {
 		return nil // no response to decode (engine-failure path; err already set)
@@ -1042,6 +1045,7 @@ func (c *Client) decodeFinalResponse(ctx context.Context, r *Request, resp *Resp
 		r.error_ = nil
 		if r.result != nil {
 			decoded = true
+			ctx = c.withDecodeAttemptValue(ctx, r) // N-1: §4.2.1 attempt key
 			if decodeErr = c.safeDecodeBody(ctx, r, contentType, body, r.result); decodeErr != nil {
 				r.result = nil
 			} else {
@@ -1060,6 +1064,7 @@ func (c *Client) decodeFinalResponse(ctx context.Context, r *Request, resp *Resp
 	default:
 		if r.error_ != nil {
 			decoded = true
+			ctx = c.withDecodeAttemptValue(ctx, r) // N-1: §4.2.1 attempt key
 			if decodeErr = c.safeDecodeBody(ctx, r, contentType, body, r.error_); decodeErr != nil {
 				r.error_ = nil
 			} else {
@@ -1089,6 +1094,26 @@ func (c *Client) decodeFinalResponse(ctx context.Context, r *Request, resp *Resp
 		return decodeErr
 	}
 	return nil
+}
+
+// withDecodeAttemptValue restores the §4.2.1 attempt-key contract for the
+// post-loop decode stage (N-1): decodeFinalResponse runs on execute's total
+// context — the per-attempt contexts that carried ctxKeyAttempt are canceled
+// when the retry loop returns — so without this re-injection HK-009/HK-011
+// would read AttemptFromContext(ctx) == 0 (spec-review N-1: §4.2.1 lists the
+// attempt key as a MUST for every hook ctx). The FINAL attempt value
+// (r.attempt, 1-based, authoritative after the loop) is layered on under the
+// exact D-21 gate of newAttemptContext (retry.go): contextValuesEnabled for
+// the client-level consumers ORed with hasAnyHook(c, r) so a request carrying
+// exclusively request-level hooks still observes the value (M2-08 KF-3).
+// Callers invoke it only on the decode branches, so the zero-hook,
+// zero-configuration path and every skipped decode stay allocation-free
+// (G-08: the B1/B3/B5 budgets are untouched).
+func (c *Client) withDecodeAttemptValue(ctx context.Context, r *Request) context.Context {
+	if contextValuesEnabled(c) || hasAnyHook(c, r) {
+		return context.WithValue(ctx, ctxKeyAttempt, r.attempt)
+	}
+	return ctx
 }
 
 // === M3-05 observability helpers (13-obs §2/§3/§5) ===

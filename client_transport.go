@@ -11,20 +11,35 @@ import (
 // already exposes are passed through without a second abstraction), the
 // HK-007 WrapTransport registration and the Build freeze.
 
-// rejectFrozenSetter enforces the Build freeze for the CFG-002 transport
-// setters (hook spec §6.5.5: "首次 Do() 后调用任一 CFG-002 setter MUST 记录
-// c.err 并在下次 Do() 返回该 error + logr.Error()；MUST NOT panic，MUST NOT
-// 静默忽略"). It reports whether the caller MUST abort the mutation because
-// the chain is already frozen: when true, the rejection has been recorded on
-// the deferred configuration error channel (c.err, sticky) and logged via
-// logr.Error (both through recordDeferredError), exactly like the WrapTransport
-// post-freeze path (P1-3). The message wording matches WrapTransport's.
-func (c *Client) rejectFrozenSetter(setter string) bool {
+// Rejection reason clauses of the post-Build setter message (P1-3): the
+// transport setters froze the HK-007 decoration chain, while the engine-config
+// setters in client.go (timeouts, observability sinks, hook dispatch escape
+// switches) froze configuration values the execute path reads lock-free (A5).
+// Each setter reports the reason that is truthful for it, keeping the rendered
+// error in the "resty: <setter>: <reason>: <remedy>" house style.
+const (
+	frozenReasonTransport = "the transport chain is already frozen"
+	frozenReasonConfig    = "the client configuration is frozen"
+)
+
+// rejectFrozenSetter enforces the Build freeze for the configuration setters
+// (hook spec §6.5.5: "首次 Do() 后调用任一 CFG-002 setter MUST 记录 c.err 并在
+// 下次 Do() 返回该 error + logr.Error()；MUST NOT panic，MUST NOT 静默忽略";
+// §6.6 extends the same contract to CFG-001/CFG-003 and §6.4.2a freezes the
+// two dispatch escape switches). It reports whether the caller MUST abort the
+// mutation because the configuration is already frozen: when true, the
+// rejection has been recorded on the deferred configuration error channel
+// (c.err, sticky) and logged via logr.Error (both through
+// recordDeferredError), exactly like the WrapTransport post-freeze path
+// (P1-3). reason selects the truthful clause for the frozen domain
+// (frozenReasonTransport for the transport setters, frozenReasonConfig for the
+// client.go engine-config setters).
+func (c *Client) rejectFrozenSetter(setter, reason string) bool {
 	if !c.built {
 		return false
 	}
 	c.recordDeferredError(errors.New(
-		"resty: " + setter + " after Build has no effect: the transport chain is already frozen; construct a new Client via Clone to change it"))
+		"resty: " + setter + " after Build has no effect: " + reason + "; construct a new Client via Clone to change it"))
 	return true
 }
 
@@ -43,7 +58,7 @@ func (c *Client) rejectFrozenSetter(setter string) bool {
 // effect (hook spec §6.5.5, P1-3). Per A5 all configuration completes before
 // the first request is issued.
 func (c *Client) SetHTTPClient(hc *http.Client) *Client {
-	if c.rejectFrozenSetter("SetHTTPClient") {
+	if c.rejectFrozenSetter("SetHTTPClient", frozenReasonTransport) {
 		return c
 	}
 	c.httpClient = hc
@@ -64,7 +79,7 @@ func (c *Client) SetHTTPClient(hc *http.Client) *Client {
 // the call is rejected on the deferred error channel and does NOT take effect
 // (hook spec §6.5.5, P1-3).
 func (c *Client) SetTransport(rt http.RoundTripper) *Client {
-	if c.rejectFrozenSetter("SetTransport") {
+	if c.rejectFrozenSetter("SetTransport", frozenReasonTransport) {
 		return c
 	}
 	c.httpClient.Transport = rt
@@ -85,7 +100,7 @@ func (c *Client) SetTransport(rt http.RoundTripper) *Client {
 // freeze the call is rejected on the deferred error channel and does NOT take
 // effect (hook spec §6.5.5, P1-3).
 func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
-	if c.rejectFrozenSetter("SetTLSClientConfig") {
+	if c.rejectFrozenSetter("SetTLSClientConfig", frozenReasonTransport) {
 		return c
 	}
 	switch t := c.httpClient.Transport.(type) {
@@ -116,7 +131,7 @@ func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
 // rejected on the deferred error channel and does NOT take effect (hook spec
 // §6.5.5, P1-3).
 func (c *Client) SetCheckRedirect(f func(*http.Request, []*http.Request) error) *Client {
-	if c.rejectFrozenSetter("SetCheckRedirect") {
+	if c.rejectFrozenSetter("SetCheckRedirect", frozenReasonTransport) {
 		return c
 	}
 	c.httpClient.CheckRedirect = f
@@ -130,7 +145,7 @@ func (c *Client) SetCheckRedirect(f func(*http.Request, []*http.Request) error) 
 // guarantee). After the freeze the call is rejected on the deferred error
 // channel and does NOT take effect (hook spec §6.5.5, P1-3).
 func (c *Client) SetCookieJar(jar http.CookieJar) *Client {
-	if c.rejectFrozenSetter("SetCookieJar") {
+	if c.rejectFrozenSetter("SetCookieJar", frozenReasonTransport) {
 		return c
 	}
 	c.httpClient.Jar = jar
@@ -158,7 +173,7 @@ func (c *Client) SetCookieJar(jar http.CookieJar) *Client {
 // be rolled back — derive a new Client via Clone and register there
 // (hook spec §6.4.4).
 func (c *Client) WrapTransport(w TransportWrapper) *Client {
-	if c.rejectFrozenSetter("WrapTransport") {
+	if c.rejectFrozenSetter("WrapTransport", frozenReasonTransport) {
 		// The chain is frozen; the wrapper never joins it (T-86 negative
 		// assertion). rejectFrozenSetter already recorded the sticky c.err and
 		// emitted the logr.Error line (hook spec §6.1.3, T-17).
