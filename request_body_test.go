@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -148,4 +150,132 @@ func TestRequest_SetJSONBody_EncodesAsJSON(t *testing.T) {
 	var gotStr string
 	require.NoError(t, json.Unmarshal([]byte(echoStr.Body), &gotStr))
 	require.Equal(t, "hello", gotStr)
+}
+
+// TestRequestBody_ContentTypeProvenance is the P2-6 pin (L5 code-quality
+// report P2-6): the automatic Content-Type installed by a body setter is
+// REPLACED when the body representation switches (form→json / json→form keep
+// the declared type consistent with the actual encoding), while an explicit
+// user Content-Type — set via SetHeader/AddHeader/SetHeaders before OR after
+// the body setter — always wins (autoContentType provenance flag).
+func TestRequestBody_ContentTypeProvenance(t *testing.T) {
+	t.Run("form then json switches the automatic type", func(t *testing.T) {
+		r := New().R()
+		r.SetFormData(map[string]string{"a": "1"}).SetJSONBody(map[string]int{"b": 2})
+		assert.Equal(t, "application/json", r.header.Get("Content-Type"),
+			"the stale automatic form type MUST be replaced by the JSON type (P2-6)")
+		assert.True(t, r.autoContentType, "the replaced value is still automatic")
+	})
+
+	t.Run("json then form switches the automatic type", func(t *testing.T) {
+		r := New().R()
+		r.SetJSONBody(map[string]int{"b": 2}).SetFormDataFromValues(url.Values{"a": []string{"1"}})
+		assert.Equal(t, "application/x-www-form-urlencoded", r.header.Get("Content-Type"),
+			"the stale automatic JSON type MUST be replaced by the form type (P2-6)")
+		assert.True(t, r.autoContentType)
+	})
+
+	t.Run("explicit SetHeader before the body setter wins", func(t *testing.T) {
+		r := New().R()
+		r.SetHeader("Content-Type", "text/plain").SetJSONBody(map[string]int{"b": 2})
+		assert.Equal(t, "text/plain", r.header.Get("Content-Type"),
+			"an explicit user Content-Type is NEVER overwritten (11-api §3.2)")
+		assert.False(t, r.autoContentType)
+		r.SetFormData(map[string]string{"a": "1"})
+		assert.Equal(t, "text/plain", r.header.Get("Content-Type"),
+			"the explicit value survives later body setters as well")
+	})
+
+	t.Run("explicit SetHeader after a body setter clears the provenance", func(t *testing.T) {
+		r := New().R()
+		r.SetJSONBody(map[string]int{"b": 2}).SetHeader("Content-Type", "text/csv")
+		assert.Equal(t, "text/csv", r.header.Get("Content-Type"))
+		assert.False(t, r.autoContentType, "the explicit set clears the automatic provenance")
+		r.SetFormData(map[string]string{"a": "1"})
+		assert.Equal(t, "text/csv", r.header.Get("Content-Type"),
+			"the user value now wins over the body-setter default (P2-6)")
+	})
+
+	t.Run("lowercase explicit key clears the provenance too", func(t *testing.T) {
+		r := New().R()
+		r.SetJSONBody(map[string]int{"b": 2}).SetHeader("content-type", "text/csv")
+		assert.Equal(t, "text/csv", r.header.Get("Content-Type"),
+			"http.Header canonicalizes — the comparison MUST as well")
+		assert.False(t, r.autoContentType)
+	})
+
+	t.Run("AddHeader marks the Content-Type explicit", func(t *testing.T) {
+		r := New().R()
+		r.SetJSONBody(map[string]int{"b": 2}).AddHeader("Content-Type", "text/csv")
+		assert.Equal(t, []string{"application/json", "text/csv"}, r.header.Values("Content-Type"))
+		assert.False(t, r.autoContentType, "AddHeader is an explicit user act (P2-6)")
+		r.SetFormDataFromValues(url.Values{"a": []string{"1"}})
+		assert.Equal(t, []string{"application/json", "text/csv"}, r.header.Values("Content-Type"),
+			"the body setter MUST NOT touch the explicit multi-value header")
+	})
+
+	t.Run("SetHeaders batch marks the Content-Type explicit", func(t *testing.T) {
+		r := New().R()
+		r.SetJSONBody(map[string]int{"b": 2}).
+			SetHeaders(map[string]string{"Content-Type": "text/csv", "X-A": "1"})
+		assert.Equal(t, "text/csv", r.header.Get("Content-Type"))
+		assert.Equal(t, "1", r.header.Get("X-A"))
+		assert.False(t, r.autoContentType)
+		r.SetFormData(map[string]string{"a": "1"})
+		assert.Equal(t, "text/csv", r.header.Get("Content-Type"))
+	})
+
+	t.Run("non-Content-Type headers keep the provenance", func(t *testing.T) {
+		r := New().R()
+		r.SetJSONBody(map[string]int{"b": 2}).SetHeader("X-A", "1")
+		assert.True(t, r.autoContentType,
+			"only an explicit Content-Type clears the automatic provenance")
+		r.SetFormData(map[string]string{"a": "1"})
+		assert.Equal(t, "application/x-www-form-urlencoded", r.header.Get("Content-Type"))
+	})
+}
+
+// TestRequestBody_FormThenJSON_EncodesConsistently is the P2-6 end-to-end
+// regression: the former behavior sent a JSON body under the stale form
+// Content-Type, and the encoder lookup short-circuited with the confusing
+// "codec not found for content type" error (the report's computed evidence).
+// Now the wire request declares application/json and carries the JSON body.
+func TestRequestBody_FormThenJSON_EncodesConsistently(t *testing.T) {
+	srv := newTestServer(t, echoHandler(t))
+	c := newReqTestClient(t, srv)
+
+	resp, err := c.R().
+		SetFormData(map[string]string{"a": "1"}).
+		SetJSONBody(reqTestUser{ID: 7, Name: "Alice"}).
+		Post("/p26")
+	require.NoError(t, err,
+		"the representation switch MUST NOT fail the encoder lookup (P2-6)")
+	require.True(t, resp.IsSuccess())
+
+	echo := decodeReqTestEcho(t, resp)
+	require.Equal(t, []string{"application/json"}, echo.Headers["Content-Type"],
+		"the declared type matches the actual encoding")
+	var got reqTestUser
+	require.NoError(t, json.Unmarshal([]byte(echo.Body), &got))
+	require.Equal(t, reqTestUser{ID: 7, Name: "Alice"}, got)
+}
+
+// TestRequestBody_JSONThenForm_EncodesConsistently is the reverse-direction
+// end-to-end pin: the JSON representation switches to form, and the wire
+// request declares the form type with urlencoded bytes.
+func TestRequestBody_JSONThenForm_EncodesConsistently(t *testing.T) {
+	srv := newTestServer(t, echoHandler(t))
+	c := newReqTestClient(t, srv)
+
+	resp, err := c.R().
+		SetJSONBody(reqTestUser{ID: 7, Name: "Alice"}).
+		SetFormData(map[string]string{"b": "2", "a": "1"}).
+		Post("/p26-rev")
+	require.NoError(t, err)
+	require.True(t, resp.IsSuccess())
+
+	echo := decodeReqTestEcho(t, resp)
+	require.Equal(t, []string{"application/x-www-form-urlencoded"}, echo.Headers["Content-Type"])
+	require.Equal(t, "a=1&b=2", echo.Body,
+		"the form body is urlencoded with sorted keys (T-107 semantics)")
 }

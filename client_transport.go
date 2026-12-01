@@ -67,6 +67,10 @@ func (c *Client) SetHTTPClient(hc *http.Client) *Client {
 	// httpClient.Transport, and a Clone copies it as the clone's pristine base.
 	if hc != nil {
 		c.baseTransport = hc.Transport
+		// The base is now user-owned: Close MUST NOT sweep it directly
+		// (P2-11) — the injected client's single CloseIdleConnections
+		// delegation stays the only lifecycle operation on it (T-116).
+		c.ownsBaseTransport = false
 	}
 	return c
 }
@@ -86,6 +90,10 @@ func (c *Client) SetTransport(rt http.RoundTripper) *Client {
 	// Record rt as the undecorated chain base (P0-1); nil clears it so
 	// buildTransport falls back to http.DefaultTransport (10-arch §4.6).
 	c.baseTransport = rt
+	// The base is now user-injected (or the global fallback): resty's own
+	// New() clone — never used, never pooled a connection — is dropped, and
+	// Close MUST NOT claim ownership of the caller's transport (P2-11).
+	c.ownsBaseTransport = false
 	return c
 }
 
@@ -95,10 +103,16 @@ func (c *Client) SetTransport(rt http.RoundTripper) *Client {
 // clone of http.DefaultTransport carrying cfg is installed — the global
 // http.DefaultTransport itself is never mutated. When a custom
 // non-*http.Transport RoundTripper is installed (e.g. via SetTransport), that
-// transport owns its TLS configuration and cfg is ignored: setters never fail
-// (A7), validation and diagnostics are deferred to the execute path. After the
-// freeze the call is rejected on the deferred error channel and does NOT take
-// effect (hook spec §6.5.5, P1-3).
+// transport owns its TLS configuration and cfg is ignored, reported by a
+// logr.Error line (hook spec §6.5.1 "否则记 Error() 并忽略"; the setter still
+// never fails or panics, A7 — the rejection channel is NOT used because the
+// next request stays legal, L5 recheck §六). The same applies when the global
+// http.DefaultTransport itself was replaced by a non-*http.Transport
+// RoundTripper (APM-style instrumentation, P2-1): the comma-ok assertion
+// keeps the setter panic-free, the transport stays nil so buildTransport
+// falls back to http.DefaultTransport (10-arch §4.6), and the ignore event is
+// logged via logr.Error. After the freeze the call is rejected on the
+// deferred error channel and does NOT take effect (hook spec §6.5.5, P1-3).
 func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
 	if c.rejectFrozenSetter("SetTLSClientConfig", frozenReasonTransport) {
 		return c
@@ -108,18 +122,46 @@ func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
 		t.TLSClientConfig = cfg
 		// Keep baseTransport pointing at the same *http.Transport so a Clone
 		// carries the TLS config; only needed when no setter captured it yet
-		// (direct-field-injection path), otherwise it already equals t.
+		// (direct-field-injection path), otherwise it already equals t. The
+		// transport in service here is user-provided (injected through the
+		// httpClient), so the resty-owned-base flag stays untouched (P2-11:
+		// Close's extra sweep applies only to resty's own clones).
 		if c.baseTransport == nil {
 			c.baseTransport = t
 		}
 	case nil:
 		// http.DefaultTransport is an http.RoundTripper; the concrete
-		// *http.Transport exposes Clone. Clone deep-copies, so the global
-		// DefaultTransport is never mutated (only this client's transport).
-		cloned := http.DefaultTransport.(*http.Transport).Clone()
+		// *http.Transport exposes Clone. The comma-ok assertion tolerates
+		// APM-style replacements of the global (P2-1): setters never panic
+		// (A7). Clone deep-copies, so the global DefaultTransport is never
+		// mutated (only this client's transport).
+		dt, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			// Leave the transport nil so buildTransport falls back to the
+			// global http.DefaultTransport (10-arch §4.6); cfg cannot be
+			// applied to an opaque RoundTripper. Report the ignore event at
+			// Error level (hook spec §6.5.1) — deliberately NOT via
+			// recordDeferredError: the next request stays legal, so failing
+			// it would exceed the §6.5.1 "忽略" semantics (L5 recheck §六).
+			c.logger.Error(
+				errors.New("resty: SetTLSClientConfig ignored: http.DefaultTransport is not an *http.Transport"),
+				"resty: SetTLSClientConfig ignored")
+			return c
+		}
+		cloned := dt.Clone()
 		cloned.TLSClientConfig = cfg
 		c.httpClient.Transport = cloned
 		c.baseTransport = cloned // the fresh clone is the undecorated base (P0-1)
+		c.ownsBaseTransport = true
+	default:
+		// A custom non-*http.Transport RoundTripper manages its own TLS
+		// configuration: cfg is objectively inapplicable, so it is ignored
+		// and the ignore event is reported at Error level (hook spec §6.5.1
+		// "否则记 Error() 并忽略", L5 recheck §六 — logr.Error only, NOT
+		// recordDeferredError: the next request stays legal).
+		c.logger.Error(
+			errors.New("resty: SetTLSClientConfig ignored: the installed RoundTripper is not an *http.Transport"),
+			"resty: SetTLSClientConfig ignored")
 	}
 	return c
 }

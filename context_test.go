@@ -76,6 +76,7 @@ func TestContext_RequestID_NonEmpty(t *testing.T) {
 	t.Run("named client carries a request ID", func(t *testing.T) {
 		c := New().SetName("ctx-probe") // D-21 gate: a named client enables injection
 		rt, captured := ctxTestCaptureContexts()
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = rt
 
 		_, err := c.R().Get(ctxTestProbeURL)
@@ -89,6 +90,7 @@ func TestContext_RequestID_NonEmpty(t *testing.T) {
 	t.Run("zero-configuration client falls back to empty (D-21)", func(t *testing.T) {
 		c := New() // no name, discard logger, debug off -> injection gate closed
 		rt, captured := ctxTestCaptureContexts()
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = rt
 
 		_, err := c.R().Get(ctxTestProbeURL)
@@ -108,6 +110,7 @@ func TestContext_RequestID_NonEmpty(t *testing.T) {
 func TestContext_AttemptFromContext_UpdatesPerRound(t *testing.T) {
 	c := New().SetDebug(true) // D-21 gate alternative to SetName
 	rt, captured := ctxTestCaptureContexts()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = rt
 
 	_, err := c.R().Get(ctxTestProbeURL)
@@ -124,6 +127,7 @@ func TestContext_AttemptFromContext_UpdatesPerRound(t *testing.T) {
 func TestContext_StartedAtFromContext(t *testing.T) {
 	c := New().SetName("ctx-probe") // D-21 gate: a named client enables injection
 	rt, captured := ctxTestCaptureContexts()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = rt
 
 	testStart := time.Now()
@@ -145,6 +149,7 @@ func TestContext_StartedAtFromContext(t *testing.T) {
 func TestContext_ClientNameFromContext(t *testing.T) {
 	c := New().SetName("myclient")
 	rt, captured := ctxTestCaptureContexts()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = rt
 
 	_, err := c.R().Get(ctxTestProbeURL)

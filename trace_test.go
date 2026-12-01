@@ -163,7 +163,6 @@ func TestTraceInfo_Disabled_ZeroValues(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().Get("/") // tracing deliberately NOT enabled
 	require.NoError(t, err)
@@ -183,7 +182,6 @@ func TestTraceInfo_Enabled_TotalNonZero(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().EnableTraceInfo().Get("/")
 	require.NoError(t, err)
@@ -204,7 +202,6 @@ func TestTraceInfo_Enabled_TotalNonZero(t *testing.T) {
 func TestTraceInfo_Enabled_FieldsPopulated(t *testing.T) {
 	srv := newTestServer(t, trDelayedOK)
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().EnableTraceInfo().Get("/")
 	require.NoError(t, err)
@@ -230,7 +227,6 @@ func TestTraceInfo_AttemptField(t *testing.T) {
 	c.SetBackoffFunc(FixedBackoff(time.Millisecond)).
 		SetRetryCount(2).
 		AddRetryCondition(trRetryOn5xx)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().EnableTraceInfo().Get("/")
 	require.NoError(t, err)
@@ -251,7 +247,6 @@ func TestTraceInfo_ReusedConnection(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp1, err := c.R().EnableTraceInfo().Get("/")
 	require.NoError(t, err)
@@ -283,7 +278,6 @@ func TestTraceInfo_RemoteAddr(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().EnableTraceInfo().Get("/")
 	require.NoError(t, err)
@@ -301,7 +295,6 @@ func TestTraceInfo_RemoteAddr(t *testing.T) {
 func TestTraceInfo_ValueSemantics_Immutable(t *testing.T) {
 	srv := newTestServer(t, trDelayedOK)
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().EnableTraceInfo().Get("/")
 	require.NoError(t, err)
@@ -343,11 +336,14 @@ func TestTraceInfo_ValueSemantics_Immutable(t *testing.T) {
 //     envelope budget, non-race bench gate).
 func TestTraceInfo_OneAllocPerRequest(t *testing.T) {
 	srvURL := trStartServerProcess(t)
-	t.Cleanup(releaseDefaultIdleConns) // runs BEFORE the child kill (LIFO)
 
 	restyClient := New().SetBaseURL(srvURL)
 	httpClient := &http.Client{}
 	pingURL := srvURL + "/ping"
+	// P2-11: the resty client pools on its own transport clone — close it;
+	// the helper's global sweep covers the stdlib httpClient. Runs BEFORE
+	// the child kill (LIFO).
+	t.Cleanup(func() { releaseDefaultIdleConns(restyClient) })
 
 	// Warm up BOTH paths so the pooled keep-alive connections exist before
 	// the measured rounds (14-testing §5.2 rule 2).

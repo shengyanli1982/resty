@@ -2,9 +2,11 @@ package resty
 
 import (
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // curlBodyTruncateLimit is the maximum number of request-body bytes rendered
@@ -15,6 +17,18 @@ const curlBodyTruncateLimit = 4096
 // redactedPlaceholder replaces the value of a sensitive header in debug
 // output (13-obs §2.5).
 const redactedPlaceholder = "<redacted>"
+
+// queryRedactedPlaceholder replaces the value of a sensitive URL query
+// parameter in the curl output (13-obs §2.5: "URL Query 中的 token/key/secret
+// 参数 SHOULD 值替换为 ***").
+const queryRedactedPlaceholder = "***"
+
+// sensitiveQueryKeyFragments lists the lower-cased key fragments that mark a
+// URL query parameter as sensitive (13-obs §2.5): a key MATCHES when it
+// contains any fragment as a case-insensitive substring — "token", "key" and
+// "secret" are named by the spec, and substring matching also covers the
+// compound names built from them (api_key, access_token, client_secret, ...).
+var sensitiveQueryKeyFragments = []string{"token", "key", "secret"}
 
 // sensitiveHeaders lists the header names, matched case-insensitively, whose
 // values MUST be replaced with redactedPlaceholder in the curl output and in
@@ -65,8 +79,13 @@ func (r *Request) EnableCurlOutput() *Request {
 //
 //   - Sensitive header values (sensitiveHeaders) are replaced with
 //     "<redacted>".
-//   - A body larger than curlBodyTruncateLimit bytes is truncated with the
-//     "... (truncated, total N bytes)" marker.
+//   - Sensitive URL query values — keys containing token/key/secret,
+//     case-insensitive substring match (13-obs §2.5 SHOULD) — are replaced
+//     with "***"; the rest of the URL renders byte-identical.
+//   - A body larger than curlBodyTruncateLimit bytes is truncated at a UTF-8
+//     rune boundary with the "... (truncated, total N bytes)" marker. The
+//     byte slice is taken FIRST and converted to a string afterwards (P2-7),
+//     so a huge buffered body never materializes a second full-size copy.
 //   - URL, header and body arguments are single-quoted for shell-safe
 //     copy-and-paste (embedded single quotes use the POSIX close-escape-
 //     reopen sequence).
@@ -89,7 +108,7 @@ func formatCurlCommand(raw *http.Request, body []byte) string {
 	}
 	urlStr := ""
 	if raw.URL != nil {
-		urlStr = raw.URL.String()
+		urlStr = curlRedactURL(raw.URL)
 	}
 
 	var b strings.Builder
@@ -113,15 +132,97 @@ func formatCurlCommand(raw *http.Request, body []byte) string {
 	}
 
 	if len(body) > 0 {
-		payload := string(body)
+		var payload string
 		if len(body) > curlBodyTruncateLimit {
-			payload = payload[:curlBodyTruncateLimit] +
+			// P2-7: slice the BYTES first, then convert — the former
+			// string(body)-then-truncate order transiently duplicated the
+			// whole body (a 100 MB buffer paid a 100 MB string for 4096
+			// rendered bytes). The cut backs off to the nearest UTF-8 rune
+			// boundary so the truncation never emits half a multi-byte
+			// character.
+			payload = string(body[:curlTruncateAtRuneBoundary(body, curlBodyTruncateLimit)]) +
 				"... (truncated, total " + strconv.Itoa(len(body)) + " bytes)"
+		} else {
+			payload = string(body)
 		}
 		b.WriteString(" \\\n  -d ")
 		b.WriteString(shellQuote(payload))
 	}
 	return b.String()
+}
+
+// curlTruncateAtRuneBoundary returns the largest cut <= limit such that
+// body[:cut] ends on a UTF-8 rune boundary: while body[cut] is a rune
+// continuation byte the rune straddles the limit, so the cut backs off. The
+// scan is bounded to utf8.UTFMax steps — on invalid UTF-8 (binary bodies) a
+// long run of continuation bytes stops the backoff early and the cut stays
+// within 4 bytes of the limit, which is the correct trade for a debug
+// rendering (P2-7). body must be longer than limit.
+func curlTruncateAtRuneBoundary(body []byte, limit int) int {
+	cut := limit
+	for i := 0; i < utf8.UTFMax && cut > 0 && !utf8.RuneStart(body[cut]); i++ {
+		cut--
+	}
+	return cut
+}
+
+// curlRedactURL renders u for the curl output with sensitive query values
+// masked (13-obs §2.5 SHOULD: token/key/secret query parameters render as
+// "***"). Only RawQuery is ever touched and only when a sensitive key is
+// actually present, so every other byte of the URL — including the original
+// query encoding and parameter order of non-sensitive pairs — survives
+// verbatim for copy-and-paste fidelity. The request's own URL is never
+// mutated (display-only redaction, D-33 style).
+func curlRedactURL(u *url.URL) string {
+	if u.RawQuery == "" {
+		return u.String()
+	}
+	redacted := redactQueryValues(u.RawQuery)
+	if redacted == u.RawQuery {
+		return u.String()
+	}
+	shallow := *u
+	shallow.RawQuery = redacted
+	return shallow.String()
+}
+
+// redactQueryValues replaces the value of every sensitive "key=value" pair
+// in rawQuery with queryRedactedPlaceholder, scanning pair by pair so the
+// untouched pairs keep their original bytes (no url.Values round trip: that
+// would re-sort and re-encode the whole query). A key matches when its
+// unescaped, lower-cased form contains a sensitiveQueryKeyFragments entry;
+// pairs without "=" carry no value and are left alone.
+func redactQueryValues(rawQuery string) string {
+	pairs := strings.Split(rawQuery, "&")
+	changed := false
+	for i, pair := range pairs {
+		rawKey, _, hasValue := strings.Cut(pair, "=")
+		if !hasValue {
+			continue
+		}
+		key := rawKey
+		if unescaped, err := url.QueryUnescape(rawKey); err == nil {
+			key = unescaped
+		}
+		if isSensitiveQueryKey(key) {
+			pairs[i] = rawKey + "=" + queryRedactedPlaceholder
+			changed = true
+		}
+	}
+	if !changed {
+		return rawQuery
+	}
+	return strings.Join(pairs, "&")
+}
+
+// isSensitiveQueryKey reports whether the (already unescaped) query key
+// contains a sensitive fragment as a case-insensitive substring (13-obs
+// §2.5: token/key/secret parameters).
+func isSensitiveQueryKey(key string) bool {
+	lower := strings.ToLower(key)
+	return slices.ContainsFunc(sensitiveQueryKeyFragments, func(frag string) bool {
+		return strings.Contains(lower, frag)
+	})
 }
 
 // redactHeader returns the display value of a header: sensitive headers

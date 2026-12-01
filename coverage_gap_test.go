@@ -199,7 +199,6 @@ func TestCovDebugWithTrace_RendersTraceLine(t *testing.T) {
 	c := newTestClient(t, srv)
 	c.SetLogger(logr.New(sink))
 	c.SetDebug(true)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().EnableTraceInfo().Get("/")
 	require.NoError(t, err)
@@ -334,7 +333,6 @@ func TestCovRetryDecisionLine_WithSink(t *testing.T) {
 	c.SetRetryCount(1).AddRetryCondition(covRetryOn5xx)
 	// c.backoffFunc deliberately left nil: the retry loop MUST fall back to
 	// DefaultBackoff (retry.go step 13b).
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().Get("/")
 	require.NoError(t, err)
@@ -442,7 +440,6 @@ func TestCovResponse_StatusAndCookies(t *testing.T) {
 		w.WriteHeader(http.StatusTeapot)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().Get("/")
 	require.NoError(t, err)
@@ -485,7 +482,6 @@ func TestCovMultipart_MissingFile_FailsRequest(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	missing := filepath.Join(t.TempDir(), "cov-missing.bin")
 	_, err := c.R().SetFile("upload", missing).Post("/")
@@ -505,7 +501,6 @@ func TestCovMultipart_NilReaderField(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().
 		SetMultipartField("meta", "cov.json", "application/json", nil). // headers-only part
@@ -529,7 +524,6 @@ func TestCovMultipart_FieldReaderError(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	_, err := c.R().
 		SetMultipartField("bad", "bad.bin", "application/octet-stream", covErrReader{}).
@@ -703,7 +697,6 @@ func TestCovHostOverrideRejected_BodyClosed(t *testing.T) {
 		hr.URL.Host = "cov-evil.example" // simulated SSRF rewrite via HK-010
 		return nil
 	})
-	t.Cleanup(releaseDefaultIdleConns)
 
 	// SetBody gives the built request a non-nil Body, exercising the close arm.
 	_, err := c.R().SetBody("cov-payload").Post("/")

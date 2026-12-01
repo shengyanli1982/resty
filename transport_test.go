@@ -92,6 +92,14 @@ func (s *m211LogSink) countErrors() int {
 	return n
 }
 
+// snapshotEntries returns a copy of the captured log entries (P2-3 tests
+// inspect the V(1) nil-ignored lines through it).
+func (s *m211LogSink) snapshotEntries() []m211LogEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]m211LogEntry(nil), s.entries...)
+}
+
 // m211OrderRecorder records ordered decoration-chain traversal events.
 type m211OrderRecorder struct {
 	mu     sync.Mutex
@@ -190,8 +198,10 @@ func m211CannedResponse(req *http.Request, body string) *http.Response {
 }
 
 // m211ReleaseDefaultIdleConns closes the idle keep-alive connections pooled
-// by the global http.DefaultTransport after the test, so the package-wide
-// goleak guard (leak_test.go, 14-testing §2.6) stays green. Own-prefix twin
+// by the GLOBAL http.DefaultTransport (stdlib/fallback transports) after the
+// test, so the package-wide goleak guard (leak_test.go, 14-testing §2.6) stays
+// green. P2-11 note: New() clients pool on their own private clone, released
+// via newTestClient's t.Cleanup(c.Close) or an explicit Close. Own-prefix twin
 // of the established wave-local helper pattern (task card: goleak cleanup
 // after real-network tests is mandatory).
 func m211ReleaseDefaultIdleConns(t *testing.T) {
@@ -312,8 +322,10 @@ func TestWrapTransport_AfterBuildFails(t *testing.T) {
 
 // TestBuildTransport_NoWrappers_ReturnsBase covers the zero-wrapper contract
 // of buildTransport (M1-09 scope, 10-arch §4.6): with no registered wrapper
-// the configured base MUST be returned as-is, and an unconfigured base
-// defaults to http.DefaultTransport.
+// the configured base MUST be returned as-is. A New() client carries its OWN
+// private DefaultTransport clone as the default base (P2-11), and clearing
+// the base via SetTransport(nil) restores the documented fallback to the
+// global http.DefaultTransport (10-arch §4.6).
 func TestBuildTransport_NoWrappers_ReturnsBase(t *testing.T) {
 	base := &m211MarkerRT{body: "ok"}
 	c := New()
@@ -321,9 +333,20 @@ func TestBuildTransport_NoWrappers_ReturnsBase(t *testing.T) {
 	assert.Same(t, base, c.buildTransport(),
 		"with zero wrappers buildTransport MUST return the base untouched (10-arch §4.6)")
 
-	c2 := New() // no transport configured
-	assert.Same(t, http.DefaultTransport, c2.buildTransport(),
+	c2 := New() // default base: resty's own DefaultTransport clone (P2-11)
+	built2, ok := c2.buildTransport().(*http.Transport)
+	require.True(t, ok, "the default base MUST be an *http.Transport clone (P2-11)")
+	assert.NotSame(t, http.DefaultTransport, built2,
+		"P2-11: New() MUST NOT pool on the global http.DefaultTransport")
+	assert.True(t, c2.ownsBaseTransport,
+		"the New() clone is resty-owned, so Close sweeps it directly (P2-11)")
+
+	c3 := New()
+	c3.SetTransport(nil) // clears the base: the global fallback is restored
+	assert.Same(t, http.DefaultTransport, c3.buildTransport(),
 		"a nil base MUST default to http.DefaultTransport (10-arch §4.6)")
+	assert.False(t, c3.ownsBaseTransport,
+		"SetTransport hands base ownership back — the global is never resty-owned (P2-11)")
 }
 
 // TestRoundTripperFunc_Adapter covers the roundTripperFunc adapter of

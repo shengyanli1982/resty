@@ -45,10 +45,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// retry12ReleaseIdleConns closes the idle keep-alive connections pooled by
-// http.DefaultTransport (the transport a default New() client dispatches
-// through) so the package-wide goleak guard (leak_test.go) stays green.
-// Own-prefix wave-local helper of the M2-12 test files (task card G-04).
+// retry12ReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool
+// (stdlib/fallback transports) so the package-wide goleak guard (leak_test.go)
+// stays green. P2-11 note: a default New() client dispatches through its OWN
+// private transport clone — that pool is released via newTestClient's
+// t.Cleanup(c.Close) or an explicit Close in the test body. Own-prefix
+// wave-local helper of the M2-12 test files (task card G-04).
 func retry12ReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }
@@ -166,8 +168,9 @@ func (rec *retry12BodyRecorder) snapshot() []*retry12BodyTracker {
 // directly: this M2-era helper predates SetLogger (landed in M3-04; same
 // pattern as the other M2 test waves, e.g. m210LogSink).
 type retry12LogSink struct {
-	mu   sync.Mutex
-	errs []string
+	mu      sync.Mutex
+	errs    []string
+	errVals []error
 }
 
 // Init implements logr.LogSink.
@@ -179,11 +182,25 @@ func (s *retry12LogSink) Enabled(int) bool { return true }
 // Info implements logr.LogSink (not recorded).
 func (s *retry12LogSink) Info(int, string, ...any) {}
 
-// Error implements logr.LogSink and records the message of the call.
-func (s *retry12LogSink) Error(_ error, msg string, _ ...any) {
+// Error implements logr.LogSink and records the message and the error value
+// of the call (P2-8: logr's Error contract carries a non-nil error, so the
+// recorded errVals are assertable).
+func (s *retry12LogSink) Error(err error, msg string, _ ...any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.errs = append(s.errs, msg)
+	s.errVals = append(s.errVals, err)
+}
+
+// firstErrorValue returns the error value of the first recorded Error call
+// (nil-safe: nil when no Error call happened).
+func (s *retry12LogSink) firstErrorValue() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.errVals) == 0 {
+		return nil
+	}
+	return s.errVals[0]
 }
 
 // WithValues implements logr.LogSink.

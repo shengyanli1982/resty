@@ -158,10 +158,12 @@ func TestBenchServerProcess(t *testing.T) {
 // server base URL. The child is terminated via b.Cleanup (stdin close +
 // Kill + Wait), so no server process outlives a benchmark.
 //
-// Cleanup order is LIFO: callers register releaseDefaultIdleConns AFTER
-// this helper so the client-side idle keep-alive connections pooled in
-// http.DefaultTransport are dropped BEFORE the child is killed, keeping the
-// package-wide goleak guard (leak_test.go) green under -bench.
+// Cleanup order is LIFO: callers register the releaseDefaultIdleConns-based
+// cleanup AFTER this helper so the client-side idle keep-alive connections —
+// pooled on the benchmark client's OWN private transport clone (P2-11) and,
+// for stdlib baselines, on http.DefaultTransport — are dropped BEFORE the
+// child is killed, keeping the package-wide goleak guard (leak_test.go)
+// green under -bench.
 //
 // Windows notes: exec.Command(os.Executable()) resolves the real binary path
 // regardless of CWD; Process.Kill maps to TerminateProcess; the stdin-EOF
@@ -233,9 +235,12 @@ func benchWarmupGet(b *testing.B, fn func() error) {
 // SetResult. Target allocs/op ≤ 8, CI redline > 12 (14-testing §5.1).
 func BenchmarkNoHooks_Get(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	client := New().SetBaseURL(srvURL)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
 
 	benchWarmupGet(b, func() error {
 		_, err := client.R().Get("/ping")
@@ -257,9 +262,12 @@ func BenchmarkNoHooks_Get(b *testing.B) {
 // CI redline > 20 (14-testing §5.1).
 func BenchmarkNoHooks_PostJSON(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	client := New().SetBaseURL(srvURL)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
 	payload := benchPayload{Name: "bench", Value: 42}
 
 	benchWarmupGet(b, func() error {
@@ -283,9 +291,12 @@ func BenchmarkNoHooks_PostJSON(b *testing.B) {
 // 12-perf global redline allocs ≤ 16).
 func BenchmarkWithCodec_JSON_Decode(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	client := New().SetBaseURL(srvURL)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
 	payload := benchPayload{Name: "bench", Value: 42}
 	var out benchPayload
 
@@ -367,10 +378,12 @@ func benchStdlibGet(c *http.Client, url string) error {
 // (12-perf §5.1); no allocs redline applies to the baseline itself.
 func BenchmarkStdlibBaseline_Get(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	httpClient := &http.Client{}
 	url := srvURL + "/ping"
+	// The stdlib baseline pools on the GLOBAL http.DefaultTransport: the
+	// helper's global sweep releases it (no resty client in this benchmark).
+	b.Cleanup(func() { releaseDefaultIdleConns() })
 
 	benchWarmupGet(b, func() error {
 		return benchStdlibGet(httpClient, url)
@@ -434,11 +447,14 @@ func benchExpectOK(resp *Response, err error) error {
 // target, > 14 FAIL — read from the output table, no in-code assert.
 func BenchmarkWithHooks_Get(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	client := New().SetBaseURL(srvURL).
 		OnBeforeRequest(benchNoopRequestHookA).
 		OnAfterResponse(benchNoopResponseHookA)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
 
 	benchWarmupGet(b, func() error {
 		_, err := client.R().Get("/ping")
@@ -467,12 +483,15 @@ func BenchmarkWithHooks_Get(b *testing.B) {
 // from the output table, no in-code assert.
 func BenchmarkWithRetry_3Attempts(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	client := New().SetBaseURL(srvURL).
 		SetRetryCount(2).
 		SetBackoffFunc(FixedBackoff(time.Millisecond)).
 		AddRetryCondition(benchRetryOn5xx)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
 
 	benchWarmupGet(b, func() error {
 		resp, err := client.R().Get("/flaky")
@@ -567,7 +586,6 @@ func BenchmarkZeroHookDispatch(b *testing.B) {
 // output table, no in-code assert.
 func BenchmarkFiveHooks_Get(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	client := New().SetBaseURL(srvURL).
 		OnBeforeRequest(benchNoopRequestHookA).
@@ -575,6 +593,10 @@ func BenchmarkFiveHooks_Get(b *testing.B) {
 		OnRequestBuilt(benchNoopRawRequestHook).
 		OnAfterResponse(benchNoopResponseHookA).
 		OnAfterResponse(benchNoopResponseHookB)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
 
 	benchWarmupGet(b, func() error {
 		_, err := client.R().Get("/ping")
@@ -607,9 +629,12 @@ func benchPassthroughWrapper(rt http.RoundTripper) http.RoundTripper {
 // redline (M2-15 task card); CI follows the allocs/op trend.
 func BenchmarkTransportWrapper(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	client := New().SetBaseURL(srvURL).WrapTransport(benchPassthroughWrapper)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
 
 	benchWarmupGet(b, func() error {
 		_, err := client.R().Get("/ping")
@@ -685,11 +710,14 @@ const benchOverheadMaxDelta = 6.0
 // human inspection; the trailing timing loop tracks the resty path's ns/op.
 func BenchmarkNoHooks_Overhead(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
-	b.Cleanup(releaseDefaultIdleConns)
 
 	restyClient := New().SetBaseURL(srvURL)
 	httpClient := &http.Client{}
 	url := srvURL + "/ping"
+	// P2-11: the resty client pools on its own clone (close releases it); the
+	// helper's global sweep covers the stdlib httpClient. BEFORE the child
+	// kill (LIFO).
+	b.Cleanup(func() { releaseDefaultIdleConns(restyClient) })
 
 	// Warm up BOTH paths so the pooled keep-alive connection exists before
 	// the measured rounds (14-testing §5.2 rule 2).

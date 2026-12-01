@@ -105,9 +105,19 @@ func (trc *trackingReadCloser) Close() error {
 // newTestClient creates a Client whose base URL points at srv.
 // In-package form of the 14-testing §4.4 signature (*resty.Client -> *Client,
 // resty.New() -> New()); unit tests live in package resty per §2.1.
+//
+// P2-11 migration: a New() client pools keep-alive connections on its OWN
+// private transport clone (no longer on the global http.DefaultTransport),
+// so the package-wide goleak guard needs a per-client sweep: Close is
+// registered via t.Cleanup and releases exactly that client's pool. It runs
+// AFTER every cleanup the test registers later (LIFO), is idempotent with an
+// explicit Close inside the test body, and harmless for clients that never
+// touched the network.
 func newTestClient(t *testing.T, srv *httptest.Server) *Client {
 	t.Helper()
-	return New().SetBaseURL(srv.URL)
+	c := New().SetBaseURL(srv.URL)
+	t.Cleanup(c.Close)
+	return c
 }
 
 // hookRecorder records hook invocation order and arguments (14-testing

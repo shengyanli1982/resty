@@ -54,10 +54,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// wrcReleaseIdleConns closes the idle keep-alive connections pooled by the
-// shared http.DefaultTransport so the package-level goleak guard
+// wrcReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool
+// (stdlib/fallback transports) so the package-level goleak guard
 // (leak_test.go TestMain) sees no leftover net/http goroutines (task card:
-// idle cleanup with the file's own helper prefix).
+// idle cleanup with the file's own helper prefix). P2-11 note: New() clients
+// pool on their own private clone, released via newTestClient's
+// t.Cleanup(c.Close) or an explicit Close in the test body.
 func wrcReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }

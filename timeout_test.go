@@ -24,10 +24,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// timeoutTestReleaseIdleConns closes the idle keep-alive connections pooled
-// by http.DefaultTransport after tests that issue real requests, keeping the
-// package-wide goleak guard (leak_test.go) green. Local to this file per the
-// M1-14 dispatch (no cross-file references to other workers' helpers).
+// timeoutTestReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle
+// pool after tests that issue real requests through stdlib/fallback
+// transports, keeping the package-wide goleak guard (leak_test.go) green.
+// P2-11 note: New() clients pool on their own private clone, released via
+// newTestClient's t.Cleanup(c.Close) or an explicit Close. Local to this file
+// per the M1-14 dispatch (no cross-file references to other workers' helpers).
 func timeoutTestReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }

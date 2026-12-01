@@ -64,10 +64,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// hcReleaseIdleConns closes the idle keep-alive connections pooled by the
-// shared http.DefaultTransport so the package-level goleak guard
-// (leak_test.go TestMain) sees no leftover net/http read/write goroutines
-// (task card: idle cleanup with the file's own helper prefix).
+// hcReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool so the
+// package-level goleak guard (leak_test.go TestMain) sees no leftover net/http
+// read/write goroutines from stdlib/fallback transports (task card: idle
+// cleanup with the file's own helper prefix). P2-11 note: resty New() clients
+// pool on their own private clone — released via newTestClient's
+// t.Cleanup(c.Close) or an explicit Close in the test body.
 func hcReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }

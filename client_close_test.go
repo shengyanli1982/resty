@@ -122,7 +122,7 @@ func TestClient_Close_Idempotent(t *testing.T) {
 		_, _ = w.Write([]byte("ok"))
 	})
 	c := newTestClient(t, srv)
-	t.Cleanup(wrcReleaseIdleConns) // safety net: the default transport is shared
+	t.Cleanup(wrcReleaseIdleConns) // safety net: global fallback sweep (P2-11: the client's own pool is closed by newTestClient's cleanup)
 
 	// A real pooled connection exists, so the idempotent Close actually
 	// exercises CloseIdleConnections against a live pool before the repeats.
@@ -490,4 +490,59 @@ func TestConcurrency_ClientCloseVsInflight(t *testing.T) {
 	_, err = c.R().Get("/after-stress")
 	require.ErrorIs(t, err, ErrClientClosed,
 		"after the race the client MUST be closed (11-api §2.5)")
+}
+
+// TestClient_Close_SweepsOwnedHiddenBase is the P2-11 Close pin: when an
+// HK-007 wrapper hides the resty-owned base clone (the outermost chain link
+// is a plain RoundTripper WITHOUT CloseIdleConnections, so the stdlib
+// delegation inside Close cannot reach the pool), Close MUST still release
+// the owned pool's idle connections via the direct owned-base sweep —
+// otherwise every default client with a wrapper would leak its keep-alive
+// goroutines past Close (goleak).
+func TestClient_Close_SweepsOwnedHiddenBase(t *testing.T) {
+	srv, ctr := wrcNewConnCountingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	c := New().SetBaseURL(srv.URL)
+	require.True(t, c.ownsBaseTransport, "New() owns its private base clone (P2-11)")
+	c.WrapTransport(func(next http.RoundTripper) http.RoundTripper {
+		// roundTripperFunc implements ONLY RoundTrip: the frozen chain hides
+		// the base from http.Client.CloseIdleConnections' interface check.
+		return roundTripperFunc(next.RoundTrip)
+	})
+
+	resp, err := c.R().Get("/owned-sweep")
+	require.NoError(t, err)
+	require.Equal(t, "ok", resp.String())
+
+	c.Close()
+	// The idle connection MUST be gone even though the delegation path was
+	// blocked by the wrapper (P2-11 owned-base sweep).
+	wrcWaitConnsOpen(t, ctr, 0)
+
+	// Idempotent second Close stays a no-op (T-113 semantics preserved).
+	require.NotPanics(t, func() { c.Close() })
+	wrcWaitConnsOpen(t, ctr, 0)
+}
+
+// TestClient_Close_InjectedTransportSingleSweep pins the P2-11 ownership
+// boundary on the injection side: after SetTransport the base belongs to the
+// caller — ownsBaseTransport is cleared, so Close performs exactly the one
+// stdlib CloseIdleConnections delegation and MUST NOT sweep the injected
+// transport a second time (T-116 counting semantics, extended to SetTransport).
+func TestClient_Close_InjectedTransportSingleSweep(t *testing.T) {
+	rt := &clsIdleCountingRT{}
+	c := New().SetBaseURL("http://resty.invalid")
+	c.SetTransport(rt)
+	require.False(t, c.ownsBaseTransport,
+		"a user-injected transport is NOT resty-owned (P2-11)")
+
+	resp, err := c.R().Get("/probe")
+	require.NoError(t, err)
+	require.Equal(t, "stub-ok", resp.String())
+
+	c.Close()
+	assert.Equal(t, int32(1), rt.closeIdleCalls.Load(),
+		"exactly one CloseIdleConnections delegation reaches the injected transport (T-116/P2-11)")
 }

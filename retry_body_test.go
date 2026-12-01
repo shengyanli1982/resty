@@ -459,6 +459,14 @@ func TestRetry_HK010_BodyOverrideNoGetBody(t *testing.T) {
 	assert.Zero(t, onRetryCalls.Load(), "HK-005 never fires for a disabled retry")
 	assert.GreaterOrEqual(t, sink.countErrors(), 1,
 		"the invariant violation MUST be logged via logr.Error (§5.4.4 detection rule (a))")
+	// P2-8 (L5 code-quality report): logr's Error contract carries a NON-NIL
+	// error value — funcr renders a nil err as "<nil>" and bridged sinks may
+	// reject it. The literal description travels in the constructed error.
+	loggedErr := sink.firstErrorValue()
+	require.NotNil(t, loggedErr, "logr.Error MUST carry a constructed non-nil error (P2-8)")
+	assert.Contains(t, loggedErr.Error(), "retries disabled",
+		"the error value describes the invariant violation (hook spec §5.4.4)")
+	assert.Contains(t, loggedErr.Error(), "GetBody")
 }
 
 // TestResourceSafety_RetryDrainsPrevBody is T-51 (hook spec §9.1, §5.4.4/

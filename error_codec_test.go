@@ -37,9 +37,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// errcReleaseIdleConns closes the idle keep-alive connections that New()
-// clients pool on http.DefaultTransport so the package-wide goleak guard
-// (leak_test.go, 14-testing §2.6) sees no leftover transport goroutines.
+// errcReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool so
+// the package-wide goleak guard (leak_test.go, 14-testing §2.6) sees no
+// leftover transport goroutines from stdlib/fallback transports. P2-11 note:
+// New() clients pool on their own private clone, released via newTestClient's
+// t.Cleanup(c.Close) or an explicit Close in the test body.
 func errcReleaseIdleConns(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -57,6 +59,7 @@ func TestHookError_Unwrap(t *testing.T) {
 
 	c := New()
 	c.OnBeforeRequest(func(context.Context, *Request) error { return errSentinel })
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		transportCalled = true
 		return nil, errors.New("MUST NOT be reached: HK-001 short-circuits before dispatch")
@@ -86,6 +89,7 @@ func TestError_HookError_Fields(t *testing.T) {
 	c.OnBeforeRequest(func(context.Context, *Request) error { return nil })
 	c.OnBeforeRequest(func(context.Context, *Request) error { return nil })
 	c.OnBeforeRequest(func(context.Context, *Request) error { return errSentinel }) // index 2
+	c.baseTransport = nil                                                           // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		transportCalled = true
 		return nil, errors.New("MUST NOT be reached")
@@ -174,6 +178,7 @@ func TestCodec_EncoderPanic_Recovery(t *testing.T) {
 		hr.record(HookIDOnAfterResponse, "client", 0)
 		return nil
 	})
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		transportCalled = true
 		return nil, errors.New("MUST NOT be reached: the encode panic short-circuits")
@@ -245,6 +250,7 @@ func TestCodec_DecoderPanic_Recovery(t *testing.T) {
 	c.OnError(func(context.Context, *Request, *Response, error) {
 		hr.record(HookIDOnError, "client", 0)
 	})
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusOK, "application/json", trc, int64(len(body))), nil
 	})
@@ -448,6 +454,7 @@ func TestDecoder_PartialResultWithError_NoSilentLoss(t *testing.T) {
 		}
 		return errPartial // ...and then failed
 	}))
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusOK, "application/json",
 			io.NopCloser(bytes.NewReader(body)), int64(len(body))), nil
@@ -496,6 +503,7 @@ func TestRequestBody_EdgeSizes_NilEmptyOversize(t *testing.T) {
 			_, err := w.Write([]byte(`{"encoded":true}`))
 			return err
 		}))
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			got.contentLength = req.ContentLength
 			if req.Body != nil {
@@ -533,6 +541,7 @@ func TestRequestBody_EdgeSizes_NilEmptyOversize(t *testing.T) {
 		transportCalled := false
 		c := New()
 		c.SetRequestBodyLimit(10)
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			transportCalled = true
 			return nil, errors.New("MUST NOT be reached")
@@ -555,6 +564,7 @@ func TestRequestBody_EdgeSizes_NilEmptyOversize(t *testing.T) {
 			_, err := w.Write([]byte(`{"payload":"exceeds-the-limit"}`)) // 30 bytes > limit 10
 			return err
 		}))
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			transportCalled = true
 			return nil, errors.New("MUST NOT be reached")
@@ -636,7 +646,8 @@ func TestResponseBody_BrokenPipeMidRead(t *testing.T) {
 func TestDecoder_InvalidUTF8_JSON(t *testing.T) {
 	rawBody := []byte("\xff\xfe{\"a\":1}") // invalid UTF-8 prefix ahead of the JSON value
 
-	c := New() // built-in JSON decoder (CFG-004)
+	c := New()            // built-in JSON decoder (CFG-004)
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusOK, "application/json",
 			io.NopCloser(bytes.NewReader(rawBody)), int64(len(rawBody))), nil

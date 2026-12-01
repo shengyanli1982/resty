@@ -1307,7 +1307,6 @@ func TestCovHookObservation_SlowHook(t *testing.T) {
 		time.Sleep(2 * time.Millisecond) // comfortably over the 1ns threshold
 		return nil
 	})
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().Get("/")
 	require.NoError(t, err)
@@ -1366,7 +1365,6 @@ func TestCovHookPanic_RequestBuilt(t *testing.T) {
 	c.OnRequestBuilt(func(context.Context, *http.Request) error {
 		panic("cov-request-built-boom")
 	})
-	t.Cleanup(releaseDefaultIdleConns)
 
 	_, err := c.R().Get("/")
 	require.Error(t, err, "a panicking HK-010 hook MUST abort the attempt")

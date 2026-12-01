@@ -41,6 +41,15 @@ type Request struct {
 	// field may be true while bodyStream is still nil). The retry loop's
 	// ErrBodyStreamNoRetry short-circuit keys off it (12-perf §7.1).
 	isBodyStream bool
+	// autoContentType records that the current Content-Type header value was
+	// set automatically by a body setter (SetJSONBody / SetFormData*), not
+	// explicitly by the user (P2-6). A body setter MAY overwrite an automatic
+	// value when the body representation switches — form→json chains keep the
+	// declared type consistent with the actual encoding — while an explicit
+	// SetHeader/AddHeader/SetHeaders("Content-Type", ...) clears the flag so
+	// the user value wins from then on. Construction-phase state like every
+	// other Request field (A5).
+	autoContentType bool
 
 	// Auth is expressed through the Authorization header (SetBasicAuth /
 	// SetBearerAuthToken in request_auth.go); there is no dedicated field
@@ -106,23 +115,28 @@ type Request struct {
 // SetHeader sets a single request header, overwriting any existing value for
 // key (11-api §3.1). The header map is lazily initialized on first use
 // (12-perf §2.1). SetHeader performs no input validation (guardrail G-09).
+// Setting Content-Type marks it as an explicit user choice: body setters no
+// longer overwrite it afterwards (P2-6).
 func (r *Request) SetHeader(key, value string) *Request {
 	if r.header == nil {
 		r.header = make(http.Header, 4)
 	}
 	r.header.Set(key, value)
+	r.clearAutoContentType(key)
 	return r
 }
 
 // SetHeaders sets multiple request headers from the given map, overwriting any
 // existing values for the supplied keys (11-api §3.1). The header map is
-// lazily initialized on first use (12-perf §2.1).
+// lazily initialized on first use (12-perf §2.1). A Content-Type entry marks
+// the header as an explicit user choice (P2-6).
 func (r *Request) SetHeaders(headers map[string]string) *Request {
 	if r.header == nil {
 		r.header = make(http.Header, len(headers))
 	}
 	for k, v := range headers {
 		r.header.Set(k, v)
+		r.clearAutoContentType(k)
 	}
 	return r
 }
@@ -130,13 +144,27 @@ func (r *Request) SetHeaders(headers map[string]string) *Request {
 // AddHeader appends a value to the given header key, preserving any existing
 // values (multi-value header), in contrast to SetHeader which overwrites them
 // (11-api §3.1). The header map is lazily initialized on first use (12-perf
-// §2.1).
+// §2.1). Adding a Content-Type value marks the header as an explicit user
+// choice (P2-6).
 func (r *Request) AddHeader(key, value string) *Request {
 	if r.header == nil {
 		r.header = make(http.Header, 4)
 	}
 	r.header.Add(key, value)
+	r.clearAutoContentType(key)
 	return r
+}
+
+// clearAutoContentType drops the autoContentType provenance flag when key is
+// the Content-Type header (compared in canonical form, so "content-type"
+// counts as well): from an explicit user set/add on, the user value wins and
+// the body setters (SetJSONBody / SetFormData*) no longer overwrite it
+// (P2-6). Keys other than Content-Type — and any call while the flag is
+// already clear, the common case — cost nothing beyond the two scalar checks.
+func (r *Request) clearAutoContentType(key string) {
+	if r.autoContentType && http.CanonicalHeaderKey(key) == "Content-Type" {
+		r.autoContentType = false
+	}
 }
 
 // SetQueryParam sets a single URL query parameter, overwriting any existing

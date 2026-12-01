@@ -23,19 +23,24 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// dbgReleaseIdleConns closes the idle keep-alive connections pooled by the
-// shared http.DefaultTransport so the package-level goleak guard
-// (leak_test.go TestMain) sees no leftover net/http goroutines after the
-// debug tests (task rule: per-file helper prefix).
+// dbgReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool so
+// the package-level goleak guard (leak_test.go TestMain) sees no leftover
+// net/http goroutines from stdlib/fallback transports after the debug tests
+// (task rule: per-file helper prefix). P2-11 note: the dbgNewClient pool is
+// the client's own private clone, released by newTestClient's
+// t.Cleanup(c.Close).
 func dbgReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }
@@ -411,4 +416,161 @@ func TestDebug_CurlOutput_FormatValid(t *testing.T) {
 		assert.Equal(t, 0, errs, "zero Error calls on a successful debug request")
 		assert.Greater(t, enabled, 0, "the Enabled() gate MUST be consulted before emitting (§2.4)")
 	})
+}
+
+// dbgCurlDPayload extracts the single-quoted -d argument (the last element)
+// from a rendered curl command for byte-level assertions.
+func dbgCurlDPayload(t *testing.T, curlOut string) string {
+	t.Helper()
+	idx := strings.LastIndex(curlOut, "-d '")
+	require.GreaterOrEqual(t, idx, 0, "the curl output MUST carry a -d element")
+	payload := curlOut[idx+len("-d '"):]
+	require.True(t, strings.HasSuffix(payload, "'"))
+	return payload[:len(payload)-1]
+}
+
+// TestCurlTruncateAtRuneBoundary is the P2-7 unit pin: the byte cut backs off
+// to the nearest UTF-8 rune boundary (at most utf8.UTFMax steps), so the
+// rendered truncation never ends with half a multi-byte character; ASCII
+// bodies cut exactly at the limit, and invalid UTF-8 stops the bounded
+// backoff early instead of scanning the whole body.
+func TestCurlTruncateAtRuneBoundary(t *testing.T) {
+	ascii := []byte(strings.Repeat("x", 5000))
+	assert.Equal(t, 4096, curlTruncateAtRuneBoundary(ascii, 4096),
+		"an ASCII body cuts exactly at the limit")
+
+	// A 3-byte rune straddling the limit (bytes 4094..4096): the cut backs
+	// off to 4094 so the rune is dropped whole.
+	straddle3 := []byte(strings.Repeat("a", 4094) + "漢tail")
+	assert.Equal(t, 4094, curlTruncateAtRuneBoundary(straddle3, 4096))
+
+	// A 4-byte rune straddling the limit (bytes 4094..4097).
+	straddle4 := []byte(strings.Repeat("a", 4094) + "𝄞tail")
+	assert.Equal(t, 4094, curlTruncateAtRuneBoundary(straddle4, 4096))
+
+	// Invalid UTF-8: a continuation-byte run longer than UTFMax stops the
+	// bounded backoff at limit-4 (P2-7: never scan the whole body).
+	invalid := []byte(strings.Repeat("a", 4090) + strings.Repeat("\x80", 20))
+	assert.Equal(t, 4092, curlTruncateAtRuneBoundary(invalid, 4096))
+}
+
+// TestDebug_CurlBodyTruncatedOnRuneBoundary is the P2-7 end-to-end pin: a
+// body whose 4096-byte limit lands inside a multi-byte rune renders a
+// valid-UTF-8 payload with no replacement character and no half rune — while
+// the byte slice is taken BEFORE the string conversion (no full-size second
+// copy of the body).
+func TestDebug_CurlBodyTruncatedOnRuneBoundary(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	sink := &dbgLogSink{enabledFn: dbgEnableV01}
+	c := dbgNewClient(t, srv, sink)
+
+	body := strings.Repeat("a", 4094) + "漢字" + strings.Repeat("b", 100)
+	resp, err := c.R().EnableCurlOutput().SetBody(body).Post("/p27-rune")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+
+	curlOut, ok := dbgFindCurl(sink)
+	require.True(t, ok, "the curl artifact MUST reach the logger (13-obs §5.1)")
+	assert.Contains(t, curlOut, "(truncated, total "+strconv.Itoa(len(body))+" bytes)",
+		"the truncation marker reports the FULL body size (§5.1)")
+
+	rendered := dbgCurlDPayload(t, curlOut)
+	payload, marker, found := strings.Cut(rendered, "... (truncated")
+	require.True(t, found, "the -d argument carries the truncation marker")
+	assert.True(t, strings.HasPrefix(marker, ", total "+strconv.Itoa(len(body))+" bytes)"))
+	assert.True(t, utf8.ValidString(payload),
+		"the truncated payload MUST be valid UTF-8 — no half character (P2-7)")
+	assert.NotContains(t, payload, "�", "no replacement rune in the output")
+	assert.NotContains(t, payload, "漢", "the rune straddling the limit is dropped whole")
+	assert.Equal(t, 4094, len(payload), "the cut backed off to the rune boundary")
+}
+
+// TestDebug_CurlOutput_SanitizesQuery is the spec-review P2-10 pin (13-obs
+// §2.5 SHOULD): query parameters whose key contains token/key/secret
+// (case-insensitive substring) render with their VALUE replaced by "***" in
+// the curl output; non-sensitive pairs keep their original bytes, and the
+// redaction is display-only — the wire request carries the real values.
+func TestDebug_CurlOutput_SanitizesQuery(t *testing.T) {
+	var mu sync.Mutex
+	gotQuery := ""
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	sink := &dbgLogSink{enabledFn: dbgEnableV01}
+	c := dbgNewClient(t, srv, sink)
+
+	resp, err := c.R().EnableCurlOutput().
+		SetQueryParam("access_token", "tok-secret-1").
+		SetQueryParam("api_key", "key-secret-2").
+		SetQueryParam("client_secret", "sec-3").
+		SetQueryParam("page", "42").
+		Get("/q")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+
+	curlOut, ok := dbgFindCurl(sink)
+	require.True(t, ok, "the curl artifact MUST reach the logger (13-obs §5.1)")
+	assert.Contains(t, curlOut, "access_token=***", "token fragment masked (§2.5)")
+	assert.Contains(t, curlOut, "api_key=***", "key fragment masked (§2.5)")
+	assert.Contains(t, curlOut, "client_secret=***", "secret fragment masked (§2.5)")
+	assert.Contains(t, curlOut, "page=42", "non-sensitive pairs render verbatim")
+	assert.NotContains(t, curlOut, "tok-secret-1", "no sensitive value leaks")
+	assert.NotContains(t, curlOut, "key-secret-2")
+	assert.NotContains(t, curlOut, "sec-3")
+
+	// Display-only redaction: the server still receives the real query.
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Contains(t, gotQuery, "access_token=tok-secret-1")
+	assert.Contains(t, gotQuery, "api_key=key-secret-2")
+	assert.Contains(t, gotQuery, "client_secret=sec-3")
+}
+
+// TestRedactQueryValues covers the pair-scanning redaction helper of the curl
+// query sanitization (13-obs §2.5): untouched pairs keep their ORIGINAL
+// bytes (no re-sort, no re-encode), keys match case-insensitively as
+// substrings, percent-encoded keys are unescaped for matching but keep their
+// raw form in the output, and value-less pairs are left alone.
+func TestRedactQueryValues(t *testing.T) {
+	assert.Equal(t, "a=1&b=2", redactQueryValues("a=1&b=2"), "no sensitive key: byte-identical")
+	assert.Equal(t, "token=***", redactQueryValues("token=abc"))
+	assert.Equal(t, "TOKEN=***", redactQueryValues("TOKEN=abc"), "case-insensitive match")
+	assert.Equal(t, "a=1&my_KEY=***&b=2", redactQueryValues("a=1&my_KEY=s3cr3t&b=2"),
+		"substring match, original pair order and bytes preserved")
+	assert.Equal(t, "flag", redactQueryValues("flag"), "a value-less pair carries nothing to mask")
+	assert.Equal(t, "token=***", redactQueryValues("token="), "an empty sensitive value is still masked")
+	assert.Equal(t, "to%6Ben=***", redactQueryValues("to%6Ben=abc"),
+		"an encoded key is unescaped for matching but keeps its raw bytes in the output")
+	assert.Equal(t, "%zz=1", redactQueryValues("%zz=1"), "an unparsable key falls back to raw matching")
+	assert.Equal(t, "monkey=***", redactQueryValues("monkey=m1"),
+		"substring semantics per 13-obs §2.5: 'key' inside 'monkey' matches")
+}
+
+// TestCurlRedactURL pins the URL-level rendering: only RawQuery is touched,
+// the caller's *url.URL is never mutated, and a sensitive-value match keeps
+// scheme/path/fragment byte-identical.
+func TestCurlRedactURL(t *testing.T) {
+	u, err := url.Parse("https://api.example.com/v1/users?token=s3cr3t&page=2#frag")
+	require.NoError(t, err)
+
+	out := curlRedactURL(u)
+	assert.Equal(t, "https://api.example.com/v1/users?token=***&page=2#frag", out)
+	assert.Equal(t, "token=s3cr3t&page=2", u.RawQuery,
+		"the request URL MUST NOT be mutated — redaction is display-only (D-33 style)")
+
+	// No query: rendered verbatim.
+	u2, err := url.Parse("https://api.example.com/v1/users")
+	require.NoError(t, err)
+	assert.Equal(t, u2.String(), curlRedactURL(u2))
+
+	// Query without sensitive keys: rendered verbatim (no re-encoding).
+	u3, err := url.Parse("https://api.example.com/x?b=2&a=1")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.example.com/x?b=2&a=1", curlRedactURL(u3),
+		"non-sensitive queries keep their original order and encoding")
 }

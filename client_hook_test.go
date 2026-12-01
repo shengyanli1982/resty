@@ -116,9 +116,13 @@ func (s *m210LogSink) countErrors() int {
 	return len(s.errs)
 }
 
-// m210ReleaseIdleConns closes the idle keep-alive connections pooled by
+// m210ReleaseIdleConns sweeps the idle keep-alive connections of the GLOBAL
 // http.DefaultTransport after the test, so the package-wide goleak guard
-// (leak_test.go) stays green. Own-prefix helper per the M2-10 task card.
+// (leak_test.go) stays green for stdlib clients and fallback-path transports.
+// P2-11 note: resty New() clients pool on their OWN private transport clone —
+// those pools are released by newTestClient's t.Cleanup(c.Close) / an explicit
+// Close in the test body, not by this global sweep. Own-prefix helper per the
+// M2-10 task card.
 func m210ReleaseIdleConns(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {

@@ -25,12 +25,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// respTestReleaseIdleConns closes the idle keep-alive connections pooled by
-// http.DefaultTransport, the transport a default New() client dispatches
-// through. Registered via t.Cleanup by every test in this file that issues a
-// real request so the package-wide goleak guard (leak_test.go) sees no
-// leftover transport goroutines. Local to this file per the M1-14 dispatch
-// (no cross-file references to other workers' private helpers).
+// respTestReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool
+// (stdlib/fallback transports). Registered via t.Cleanup by every test in
+// this file that issues a real request so the package-wide goleak guard
+// (leak_test.go) sees no leftover transport goroutines; P2-11 note: a default
+// New() client pools on its own private clone, released via newTestClient's
+// t.Cleanup(c.Close). Local to this file per the M1-14 dispatch (no
+// cross-file references to other workers' private helpers).
 func respTestReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }

@@ -291,14 +291,17 @@ func (r *Request) execute(method, url string) (*Response, error) {
 
 		httpReq, err := http.NewRequestWithContext(ctx, method, finalURL, bodyReader)
 		if err != nil {
-			if multipartPipe != nil {
-				// The engine-owned pipe never reached httpReq.Body (which
-				// would own its close from here on): close the read end so
-				// the writer goroutine unblocks and exits instead of parking
-				// on an unread pipe forever (goleak-clean, ownership
-				// contract in request_multipart.go).
-				_ = multipartPipe.Close()
-			}
+			// The attempt has started, so close ownership of the pending body
+			// already belongs to the engine (request_body.go SetBodyStream
+			// contract, hook spec §5.4.3 "短路未发送"): release it through the
+			// same single helper the pre-build short-circuit paths use (P2-2 —
+			// the former multipart-only branch leaked a user stream on this
+			// path). It covers the engine-owned multipart pipe as well: the
+			// build stage installed it as r.bodyStream, and io.PipeReader.Close
+			// is idempotent, so closing it here unblocks the writer goroutine
+			// exactly like the former explicit call (goleak-clean, ownership
+			// contract in request_multipart.go).
+			closePendingRequestBody(r)
 			return newResponse(r, nil, nil, time.Time{}, err), err
 		}
 

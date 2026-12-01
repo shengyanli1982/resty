@@ -1,6 +1,7 @@
 package resty
 
 import (
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/textproto"
@@ -148,7 +149,14 @@ func (r *Request) isMultipart() bool {
 // (goleak-clean). A part failure — a missing file, a read error — travels to
 // the reader via CloseWithError and surfaces from Execute as a transport
 // error; the setters never fail (A7), validation is deferred to the build
-// (roadmap §9.17).
+// (roadmap §9.17). A PANIC inside a user-supplied part Reader follows the
+// same error route (P2-5): the writer goroutine recovers it and closes the
+// pipe with a "resty: multipart writer panic: ..." error, so the panic
+// surfaces from Execute as a transport error instead of terminating the
+// process. HK-006 is deliberately NOT notified for it: the notification's
+// ctx semantics across goroutines are undefined here (the attempt context may
+// already be canceled while the writer is still running), so the panic value
+// travels as the pipe error text instead.
 //
 // The second result is the full "multipart/form-data; boundary=..."
 // Content-Type value for the wire request (11-api §3.2: the boundary is
@@ -162,6 +170,22 @@ func (r *Request) newMultipartBody() (*io.PipeReader, string) {
 	// The part slices are snapshotted into the goroutine arguments so the
 	// streamed view is fixed at spawn time.
 	go func(files []File, fields []MultipartField) {
+		// P2-5: File.Reader / MultipartField.Reader are arbitrary user code
+		// invoked by io.Copy on THIS goroutine — the only user-code call
+		// point outside the engine's safeCallXxx recover frames. An
+		// unrecovered panic here would take the whole process down (Go
+		// semantics), breaking the library-wide panic-convergence model. The
+		// recover turns it into a pipe write error that surfaces from Execute
+		// as a transport error (see the GoDoc above: no HK-006 notification —
+		// cross-goroutine ctx semantics are undefined). fmt is allowed on
+		// this cold path (roadmap §9.1 rule 1). pw.CloseWithError is
+		// idempotent-safe: on the normal path below it already ran, and a
+		// second close simply reports io.ErrClosedPipe which is discarded.
+		defer func() {
+			if rec := recover(); rec != nil {
+				_ = pw.CloseWithError(fmt.Errorf("resty: multipart writer panic: %v", rec))
+			}
+		}()
 		err := writeMultipartParts(w, files, fields)
 		// Close writes the trailing boundary; on an already-broken pipe it
 		// fails harmlessly and the first error wins.

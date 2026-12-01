@@ -22,9 +22,10 @@ import (
 //   - The connection pool still lives on the shared underlying *http.Transport
 //     (the undecorated base the clone's Transport points at), so the clone
 //     reuses the same pool: T-94's "shared *http.Client" is refined to "shared
-//     underlying Transport pool". When the parent has no explicit base
-//     (baseTransport nil), both fall back to http.DefaultTransport and share
-//     its pool.
+//     underlying Transport pool". By default that base is the parent's private
+//     http.DefaultTransport clone (P2-11), so parent and clone share ONE
+//     isolated pool; when the parent has no explicit base (baseTransport nil)
+//     both fall back to http.DefaultTransport and share its pool.
 //   - All configuration values, the default headers/query parameters/cookies
 //     and the encoder/decoder registries are COPIED: setters, codec
 //     registration and (from M2 on) hook registration on the clone never
@@ -79,7 +80,11 @@ func (c *Client) Clone() *Client {
 		// baseTransport is the UNDECORATED chain base (P0-1): the clone
 		// inherits the same pristine base pointer, so its own Build wraps the
 		// shared base (keeping the connection pool) instead of re-decorating
-		// the parent's frozen httpClient.Transport.
+		// the parent's frozen httpClient.Transport. Ownership is NOT
+		// inherited (P2-11): ownsBaseTransport stays false on the clone — the
+		// base belongs to the parent (its New created the private
+		// DefaultTransport clone), so only the parent's Close sweeps it
+		// directly; the clone shares the pool through the same pointer.
 		baseTransport: c.baseTransport,
 
 		reverseResponseHooks: c.reverseResponseHooks,

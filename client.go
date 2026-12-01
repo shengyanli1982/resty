@@ -107,11 +107,32 @@ type Client struct {
 	// decorated httpClient.Transport) as the chain base, and Clone copies it
 	// onto the clone's own *http.Client — that is what stops a clone's implicit
 	// Build from re-decorating the parent's already-frozen chain (double
-	// wrapping + the parent's shared-write data race). nil means "no explicit
-	// base": buildTransport then falls back to httpClient.Transport (for the
-	// direct-field-injection test path) and finally to http.DefaultTransport.
-	// Construction-phase write only (A5); read by buildTransport and Clone.
+	// wrapping + the parent's shared-write data race). New seeds it with a
+	// private clone of http.DefaultTransport (P2-11); nil means "no explicit
+	// base" (the global was replaced by a non-*http.Transport wrapper, or a
+	// setter cleared it): buildTransport then falls back to
+	// httpClient.Transport (for the direct-field-injection test path) and
+	// finally to http.DefaultTransport. Construction-phase write only (A5);
+	// read by buildTransport and Clone.
 	baseTransport http.RoundTripper
+
+	// ownsBaseTransport records that baseTransport is a PRIVATE clone of
+	// http.DefaultTransport created by resty itself — New (the default base,
+	// P2-11 / hook spec CFG-002 "调优克隆") or the SetTLSClientConfig nil
+	// branch. While set, Close additionally sweeps this clone's idle
+	// connections directly: the clone may be unreachable through
+	// httpClient.CloseIdleConnections — an unbuilt client still carries a nil
+	// httpClient.Transport (the stdlib call then falls back to the GLOBAL
+	// DefaultTransport), and a built HK-007 chain whose outermost wrapper does
+	// not implement CloseIdleConnections swallows the delegation. A
+	// user-injected transport (SetTransport/SetHTTPClient) clears the flag:
+	// its lifecycle belongs to the caller (11-api §2.5), so Close MUST NOT
+	// claim ownership of it. Construction-phase write only (A5); read by
+	// Close. The clone itself is what isolates this client's connection pool
+	// from every other in-process user of the global DefaultTransport —
+	// Close can never close their idle connections (15-eco §4.1, spec-review
+	// P2-11).
+	ownsBaseTransport bool
 
 	// Build state (M2-06, 12-perf §4.3): buildOnce makes Build idempotent —
 	// the decorated transport chain is computed and installed exactly once,
@@ -174,6 +195,12 @@ type Client struct {
 // New creates a *Client with the default configuration (10-arch §4.1):
 //
 //   - httpClient: a fresh &http.Client{}
+//   - baseTransport: a private clone of http.DefaultTransport (P2-11, hook
+//     spec CFG-002 "调优克隆") so every client owns its connection pool and
+//     Close can never touch the global transport shared with other in-process
+//     users; if the global was replaced by a non-*http.Transport wrapper
+//     (APM-style instrumentation) the clone is skipped and buildTransport
+//     falls back to http.DefaultTransport (10-arch §4.6)
 //   - logger: logr.Discard() (zero-overhead no-op logging)
 //   - reverseResponseHooks: true (post-hooks run in reverse order)
 //   - retryCount: 0 (no retry)
@@ -195,6 +222,18 @@ func New() *Client {
 		allowHostOverride:    true,
 		encoders:             make(map[string]Encoder, 2),
 		decoders:             make(map[string]Decoder, 2),
+	}
+	// P2-11 (spec-review): the default chain base is resty's OWN clone of
+	// http.DefaultTransport, never the global itself — the client's pooled
+	// connections stay isolated and Close's idle sweep cannot affect other
+	// DefaultTransport users in the process. The comma-ok assertion tolerates
+	// APM-style replacements of the global (P2-1): baseTransport then stays
+	// nil and buildTransport falls back to http.DefaultTransport. The clone
+	// is a one-time construction-phase cost; the request hot path is
+	// unaffected (G-08: B1/B3/B6 budgets measured with the clone in place).
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		c.baseTransport = dt.Clone()
+		c.ownsBaseTransport = true
 	}
 	// Built-in JSON codec (CFG-004; the only built-in registration, see
 	// 10-arch §4.5: form/multipart bypass the registry).
@@ -613,17 +652,33 @@ func (c *Client) Options(url string) (*Response, error) {
 //     atomic and every other field Close reads (httpClient, logger, name)
 //     is read-only after the construction phase (A5).
 //
-// MUST NOT release anything beyond the idle connections (15-eco §4.1,
+// MUST NOT release anything beyond idle connections (15-eco §4.1,
 // P7/T-116): when the *http.Client was injected via SetHTTPClient its
 // lifecycle belongs to the caller — Close never closes that client
 // wholesale, never nils its Transport and never touches any of its other
 // fields; the only call made on it is CloseIdleConnections, which returns
-// immediately without waiting for in-flight requests.
+// immediately without waiting for in-flight requests. When the chain base is
+// resty's OWN DefaultTransport clone (P2-11, ownsBaseTransport) its idle
+// connections are swept directly as well: the stdlib delegation above can
+// miss them — an unbuilt client still carries a nil httpClient.Transport
+// (the stdlib call then falls back to the GLOBAL DefaultTransport), and a
+// built HK-007 chain whose outermost wrapper does not implement
+// CloseIdleConnections swallows the delegation. A user-injected transport is
+// never swept twice: injection clears the ownership flag, keeping exactly
+// one CloseIdleConnections delegation observable on it (T-116).
 func (c *Client) Close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return // already closed: idempotent no-op (T-113)
 	}
 	c.httpClient.CloseIdleConnections()
+	if c.ownsBaseTransport {
+		// P2-11: release the private pool even when the delegation above
+		// could not reach it (nil or wrapper-hidden Transport). Idle-close
+		// is idempotent, so a reachable pool tolerates the second sweep.
+		if tr, ok := c.baseTransport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 	// Client shutdown is an operator-visible state change, logged at Info
 	// V=0 (13-obs §2.2: "关键状态变化（Client 关闭、Transport 固化）").
 	// The New default logr.Discard() makes this a no-op.

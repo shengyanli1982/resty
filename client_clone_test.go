@@ -267,3 +267,21 @@ func TestClient_Clone_ConcurrentParentAndClone_NoRace(t *testing.T) {
 	assert.Equal(t, int32(2*iterations), wrapperCalls.Load(),
 		"every request passes the (copied) wrapper exactly once — no double-wrap, no lost writes (P0-1)")
 }
+
+// TestClient_Clone_DoesNotInheritBaseOwnership is the P2-11 Clone pin: the
+// clone SHARES the parent's private base transport (one pool, T-94 refined),
+// but base OWNERSHIP stays with the parent — only the parent's Close sweeps
+// the pool directly, so a clone's Close can never double-claim the shared
+// base (no double CloseIdleConnections semantics on the parent's transport).
+func TestClient_Clone_DoesNotInheritBaseOwnership(t *testing.T) {
+	parent := New()
+	require.True(t, parent.ownsBaseTransport, "New() owns its private clone (P2-11)")
+
+	clone := parent.Clone()
+	assert.False(t, clone.ownsBaseTransport,
+		"ownership is NOT inherited — the parent created the base (P2-11)")
+	assert.Equal(t, parent.baseTransport, clone.baseTransport,
+		"parent and clone share the SAME pool through the shared base (T-94)")
+	assert.Same(t, clone.baseTransport, clone.httpClient.Transport,
+		"the clone's own httpClient starts from the shared undecorated base (P0-1)")
+}

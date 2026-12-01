@@ -32,6 +32,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 // midRecorder records ordered pipeline events plus the facts of the built
@@ -112,10 +113,11 @@ func midStubResponse(req *http.Request, status int, contentType string, bodyRC i
 	}
 }
 
-// midCloseIdleConns registers idle-connection cleanup so real-request tests
-// keep the package-wide goleak guard (leak_test.go) green: New() pools
-// keep-alive connections on http.DefaultTransport and these tests never call
-// Close (landed in M3-04), so the idle connections are closed directly.
+// midCloseIdleConns registers a GLOBAL http.DefaultTransport idle sweep so
+// real-request tests keep the package-wide goleak guard (leak_test.go) green
+// for stdlib/fallback transports. P2-11 note: New() clients pool keep-alive
+// connections on their own private clone — released via newTestClient's
+// t.Cleanup(c.Close) or an explicit Close in the test body.
 func midCloseIdleConns(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -145,6 +147,7 @@ func TestMiddleware_OrchestrationOrder(t *testing.T) {
 	}))
 	// Custom RoundTripper records the round-trip stage, captures the built
 	// request and returns a body that records buffer/close.
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		rec.record("roundtrip")
 		reqBody, _ := io.ReadAll(req.Body)
@@ -237,6 +240,7 @@ func TestMiddleware_HookOrderInvariant(t *testing.T) {
 			hr.record(HookIDOnRequestBuilt, "client", 0)
 			return nil
 		})
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			i := int(trips.Add(1)) - 1
 			hr.record("RoundTrip", "engine", 0)
@@ -798,6 +802,7 @@ func TestMiddleware_BodyClosedOnSuccess(t *testing.T) {
 	trc := &trackingReadCloser{Reader: bytes.NewReader(body)}
 
 	c := New()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusOK, "application/json", trc, int64(len(body))), nil
 	})
@@ -816,7 +821,8 @@ func TestMiddleware_BodyClosedOnHTTPError(t *testing.T) {
 	body := []byte(`{"error":"boom"}`)
 	trc := &trackingReadCloser{Reader: bytes.NewReader(body)}
 
-	c := New() // errorOnNon2xx defaults to false
+	c := New()            // errorOnNon2xx defaults to false
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusInternalServerError, "application/json", trc, int64(len(body))), nil
 	})
@@ -836,7 +842,8 @@ func TestMiddleware_BodyClosedOnDecodeFailure(t *testing.T) {
 	body := []byte(`not valid json`)
 	trc := &trackingReadCloser{Reader: bytes.NewReader(body)}
 
-	c := New() // built-in JSON decoder
+	c := New()            // built-in JSON decoder
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusOK, "application/json", trc, int64(len(body))), nil
 	})
@@ -962,6 +969,7 @@ func (s midLogSink) WithName(string) logr.LogSink { return s }
 func TestMiddleware_Execute_ClosedClient(t *testing.T) {
 	c := New()
 	transportCalled := false
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		transportCalled = true
 		return nil, errMidReadBoom // MUST never be reached
@@ -988,6 +996,7 @@ func TestMiddleware_Execute_ClosedClient(t *testing.T) {
 func TestMiddleware_Execute_EncodeLookupMiss(t *testing.T) {
 	c := New()
 	transportCalled := false
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		transportCalled = true
 		return nil, errMidReadBoom
@@ -1024,6 +1033,7 @@ func TestMiddleware_Execute_EncodeCodecFailure(t *testing.T) {
 		return errCodecBoom
 	}))
 	transportCalled := false
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		transportCalled = true
 		return nil, errMidReadBoom
@@ -1059,6 +1069,7 @@ func TestMiddleware_Execute_BodyStreamPassthrough(t *testing.T) {
 	respBody := &trackingReadCloser{Reader: strings.NewReader("")}
 
 	c := New()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		b, _ := io.ReadAll(req.Body)
 		gotBody = string(b)
@@ -1086,6 +1097,7 @@ func TestMiddleware_Execute_BodyStreamPassthrough(t *testing.T) {
 func TestMiddleware_Execute_RequestBuildError(t *testing.T) {
 	c := New()
 	transportCalled := false
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		transportCalled = true
 		return nil, errMidReadBoom
@@ -1109,6 +1121,7 @@ func TestMiddleware_Execute_CookiesMerged(t *testing.T) {
 
 	c := New()
 	c.SetCookie(&http.Cookie{Name: "clientck", Value: "cv"})
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		captured = req.Cookies()
 		return midStubResponse(req, http.StatusOK, "", &trackingReadCloser{Reader: strings.NewReader("")}, 0), nil
@@ -1139,6 +1152,7 @@ func TestMiddleware_Execute_ResponseBodyReadError(t *testing.T) {
 	trc := &trackingReadCloser{Reader: midErrReader{}}
 
 	c := New()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusOK, "application/json", trc, 5), nil
 	})
@@ -1164,6 +1178,7 @@ func TestMiddleware_Execute_ErrorDecodeFailure(t *testing.T) {
 	trc := &trackingReadCloser{Reader: bytes.NewReader(body)}
 
 	c := New()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return midStubResponse(req, http.StatusInternalServerError, "application/json", trc, int64(len(body))), nil
 	})
@@ -1331,4 +1346,58 @@ func TestMiddleware_AppendQuery_EmptyEncoded(t *testing.T) {
 				"an empty encoding MUST return u unchanged (no dangling separator)")
 		})
 	}
+}
+
+// midP22TrackingStream is a minimal io.ReadCloser that records Close calls —
+// the P2-2 probe for the SetBodyStream ownership contract (testutil's
+// trackingReadCloser is Reader-embedding based; this form keeps the intent
+// explicit inside the file's mid* prefix).
+type midP22TrackingStream struct {
+	closed atomic.Bool
+}
+
+// Read returns EOF: the build failure happens before any byte is consumed.
+func (s *midP22TrackingStream) Read([]byte) (int, error) { return 0, io.EOF }
+
+// Close records the call.
+func (s *midP22TrackingStream) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+// TestMiddleware_NewRequestFailure_ClosesPendingStream is the P2-2 regression
+// (L5 code-quality report P2-2): once an attempt has started, close ownership
+// of a SetBodyStream reader belongs to the engine (request_body.go contract,
+// hook spec §5.4.3 "短路未发送"). When http.NewRequestWithContext fails — here
+// an unparsable URL — the pending stream MUST be closed exactly like the
+// multipart pipe always was; the former multipart-only cleanup branch leaked
+// the user's reader (possibly an open file) on this path.
+func TestMiddleware_NewRequestFailure_ClosesPendingStream(t *testing.T) {
+	c := New() // no server: the attempt MUST fail in the build stage
+	stream := &midP22TrackingStream{}
+
+	resp, err := c.R().SetBodyStream(stream).Execute(http.MethodGet, "://mid-p22-invalid")
+	require.Error(t, err, "the unparsable URL MUST fail the attempt")
+	require.NotNil(t, resp, "engine failures still return a Response (contract C-01)")
+	require.True(t, stream.closed.Load(),
+		"the engine MUST close the pending stream when NewRequestWithContext fails (P2-2)")
+}
+
+// TestMiddleware_NewRequestFailure_ClosesMultipartPipe pins that the P2-2
+// unification (closePendingRequestBody covering BOTH the user stream and the
+// multipart pipe) keeps the former explicit multipart behavior: on a build
+// failure the engine-owned pipe read end is closed, unblocking the writer
+// goroutine (request_multipart.go ownership contract, goleak-clean).
+func TestMiddleware_NewRequestFailure_ClosesMultipartPipe(t *testing.T) {
+	c := New()
+
+	resp, err := c.R().
+		SetFileFromReader("f", "p22.txt", strings.NewReader("multipart-payload")).
+		Execute(http.MethodPost, "://mid-p22-multipart-invalid")
+	require.Error(t, err)
+	require.NotNil(t, resp)
+	// The pipe reader installed at build time is closed via the same helper;
+	// had it stayed open, the writer goroutine would park forever — assert
+	// the goroutine table is already back at the baseline (goleak).
+	goleak.VerifyNone(t)
 }

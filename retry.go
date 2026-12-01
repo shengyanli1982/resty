@@ -2,6 +2,7 @@ package resty
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -126,6 +127,19 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 		return resp, err
 	}
 
+	// P2-10: the host label of the retry-path recording points (the Info
+	// retry line and RecordRetry) is resolved AT MOST ONCE per logical
+	// request and then reused, mirroring the execute entry's "compute the
+	// labels once, share them between both calls" pattern (middleware.go).
+	// metricsHostFor re-resolves and re-parses the URL, so the former
+	// per-retry recomputation paid that cost on every scheduled retry and
+	// could drift from the entry label when a hook rewrote path/query
+	// parameters mid-flight. Lazily resolved inside the observer gate below,
+	// so the observer-free path — and the zero-retry fast path above — pay
+	// nothing (G-08).
+	var retryHost string
+	retryHostResolved := false
+
 	// General retry loop. attempt is 1-based throughout (T-22/T-162): it
 	// counts completed attempts and equals the number of the retry about to
 	// be scheduled while inside the retry branch.
@@ -168,9 +182,17 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 		// HK-010 replaced the request Body without installing GetBody: the
 		// next attempt would send an empty/misaligned body, so retries are
 		// disabled for this request (hook spec §5.4.4, T-70/T-146). The
-		// check is loop-owned; the pipeline MUST NOT duplicate it.
+		// check is loop-owned; the pipeline MUST NOT duplicate it. The Error
+		// level is what §5.4.4 detection rule (a) requires, and logr's Error
+		// contract carries a non-nil error value (P2-8: funcr renders a nil
+		// err as "<nil>" and bridged sinks may reject it), so the literal
+		// description travels in the constructed error while the message
+		// stays a literal constant (13-obs §2.4). Cold path: retry-branch
+		// misuse only.
 		if httpReq := r.rawRequest; httpReq != nil && httpReq.Body != nil && httpReq.GetBody == nil {
-			c.logger.Error(nil, "resty: retries disabled: request Body replaced without GetBody (HK-010)")
+			c.logger.Error(
+				errors.New("resty: retries disabled: request Body replaced without GetBody (HK-010)"),
+				"resty: retries disabled: request Body replaced without GetBody")
 			return resp, err
 		}
 
@@ -200,11 +222,16 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 		// the discard logger never pays the kv/host/reason construction;
 		// field names per the §2.3 whitelist. max_attempts is the total
 		// attempt budget (retries + the first attempt), matching the 1-based
-		// attempt counter.
+		// attempt counter. The host label is the once-resolved retryHost
+		// (P2-10), shared with RecordRetry below.
+		if !retryHostResolved && (c.logger.GetSink() != nil || c.metricsRecorder != nil) {
+			retryHost = metricsHostFor(r)
+			retryHostResolved = true
+		}
 		if c.logger.GetSink() != nil {
 			c.logger.Info("retrying request",
 				"method", r.method,
-				"host", metricsHostFor(r),
+				"host", retryHost,
 				"attempt", attempt,
 				"max_attempts", maxRetries+1,
 				"backoff_ms", float64(d.Microseconds())/1000.0,
@@ -236,9 +263,12 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 		// M3-05: retries_total feeds at the same anchor point — one
 		// RecordRetry per scheduled retry (T-174: 2 retries → 2 calls); the
 		// exhausted/canceled exits above never reach it. nil recorder: one
-		// check, no call (T-171).
+		// check, no call (T-171). The host label is the once-resolved
+		// retryHost (P2-10 — the former per-retry metricsHostFor
+		// recomputation is gone), resolved above under the combined observer
+		// gate which covers the recorder.
 		if c.metricsRecorder != nil {
-			c.metricsRecorder.RecordRetry(r.method, metricsHostFor(r), attempt)
+			c.metricsRecorder.RecordRetry(r.method, retryHost, attempt)
 		}
 		c.notifyRetry(ctx, r, resp, err, attempt)
 	}

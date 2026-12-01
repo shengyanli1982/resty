@@ -22,10 +22,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// respBodyTestReleaseIdleConns closes the idle keep-alive connections pooled
-// by http.DefaultTransport after tests that issue real requests, keeping the
-// package-wide goleak guard (leak_test.go) green. Local to this file per the
-// M1-14 dispatch (no cross-file references to other workers' helpers).
+// respBodyTestReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle
+// pool after tests that issue real requests through stdlib/fallback
+// transports, keeping the package-wide goleak guard (leak_test.go) green.
+// P2-11 note: New() clients pool on their own private clone, released via
+// newTestClient's t.Cleanup(c.Close) or an explicit Close. Local to this file
+// per the M1-14 dispatch (no cross-file references to other workers' helpers).
 func respBodyTestReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }
@@ -109,6 +111,7 @@ func TestResponse_StreamMode_NoBuffer(t *testing.T) {
 		payload := "payload"
 		trc := &trackingReadCloser{Reader: strings.NewReader(payload)}
 		c := New()
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = respBodyTestSyntheticRT(trc, int64(len(payload)))
 
 		resp, err := c.R().SetDoNotParseResponse(true).Get("http://stream.invalid/x")
@@ -159,6 +162,7 @@ func TestResponse_RawBody_ClosedInBufferMode(t *testing.T) {
 		payload := "payload"
 		trc := &trackingReadCloser{Reader: strings.NewReader(payload)}
 		c := New()
+		c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
 		c.httpClient.Transport = respBodyTestSyntheticRT(trc, int64(len(payload)))
 
 		resp, err := c.R().Get("http://buffered.invalid/x")

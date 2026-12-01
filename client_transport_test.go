@@ -468,6 +468,7 @@ func TestCovTransport_SetTLSClientConfig_ExistingTransport(t *testing.T) {
 func TestCovTransport_SetTLSClientConfig_CapturesDirectBase(t *testing.T) {
 	c := New()
 	tr := &http.Transport{}
+	c.baseTransport = nil       // P2-11: drop the private New() clone so buildTransport honors the injected stub
 	c.httpClient.Transport = tr // direct injection: baseTransport stays nil
 	assert.Nil(t, c.baseTransport, "precondition: no setter captured the base yet")
 
@@ -594,4 +595,69 @@ func TestTransport_SettersFrozenAfterBuild(t *testing.T) {
 	assert.Same(t, firstErr, c.err, "c.err stays the first recorded error (first-error-wins)")
 	assert.GreaterOrEqual(t, sink.countErrors(), 5,
 		"§6.5.5: every rejected setter logs (MUST NOT silently ignore)")
+}
+
+// TestTransport_SetTLSClientConfig_ReplacedDefaultTransport is the P2-1
+// regression (L5 code-quality report P2-1): http.DefaultTransport is a
+// mutable global that APM/instrumentation libraries replace with non-
+// *http.Transport wrappers. SetTLSClientConfig MUST NOT panic in that world
+// (A7 "setter 永不 panic"): the comma-ok assertion keeps the transport nil
+// so buildTransport falls back to the global DefaultTransport (10-arch
+// §4.6), and the ignore event is logged via logr.Error. New() skips its
+// private clone on the same replaced global (P2-11 comma-ok).
+func TestTransport_SetTLSClientConfig_ReplacedDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	stub := &m211MarkerRT{body: "replaced-global"}
+	http.DefaultTransport = stub
+	defer func() { http.DefaultTransport = orig }()
+
+	sink := &m211LogSink{}
+	c := New()
+	assert.Nil(t, c.baseTransport,
+		"P2-11: a replaced global leaves baseTransport nil (comma-ok false)")
+	assert.False(t, c.ownsBaseTransport, "no resty-owned clone exists")
+	c.SetLogger(logr.New(sink))
+
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec // test-only minimal TLS config
+	require.NotPanics(t, func() {
+		assert.Same(t, c, c.SetTLSClientConfig(cfg), "the setter keeps chaining")
+	}, "SetTLSClientConfig MUST NOT panic when the global was replaced (P2-1)")
+	assert.Nil(t, c.httpClient.Transport,
+		"the transport stays nil so buildTransport falls back to http.DefaultTransport")
+	assert.Same(t, stub, c.buildTransport(),
+		"buildTransport falls back to the (replaced) global DefaultTransport (10-arch §4.6)")
+	assert.Equal(t, 1, sink.countErrors(),
+		"the ignore event MUST be logged via logr.Error (hook spec §6.5.1)")
+	assert.False(t, c.built, "the client stays unbuilt — no request was issued")
+}
+
+// TestTransport_SetTLSClientConfig_CustomRoundTripperIgnored covers the
+// default arm added by the L5 recheck (§六 口径): a custom non-*http.Transport
+// RoundTripper manages its own TLS configuration, so cfg is ignored and the
+// ignore event is reported via logr.Error — hook spec §6.5.1 "否则记 Error()
+// 并忽略", and deliberately NOT via recordDeferredError: the next request
+// stays legal, so the sticky c.err channel MUST stay empty.
+func TestTransport_SetTLSClientConfig_CustomRoundTripperIgnored(t *testing.T) {
+	sink := &m211LogSink{}
+	c := New()
+	c.SetLogger(logr.New(sink))
+	rt := &m211MarkerRT{body: "custom-rt"}
+	c.SetTransport(rt)
+
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec // test-only minimal TLS config
+	require.NotPanics(t, func() {
+		assert.Same(t, c, c.SetTLSClientConfig(cfg))
+	}, "the setter never fails or panics (A7)")
+
+	assert.Same(t, rt, c.httpClient.Transport,
+		"cfg is ignored — the custom RoundTripper stays installed untouched")
+	assert.Equal(t, 1, sink.countErrors(),
+		"the ignore event MUST be logged via logr.Error (hook spec §6.5.1)")
+	assert.Nil(t, c.err,
+		"the deferred error channel MUST stay empty: the next request is legal (recheck §六)")
+
+	// The client still works: the ignored cfg does not corrupt the transport.
+	resp, err := c.R().Get("http://resty.invalid/custom-rt")
+	require.NoError(t, err)
+	assert.Equal(t, "custom-rt", resp.String())
 }

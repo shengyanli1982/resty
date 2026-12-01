@@ -35,10 +35,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// hook9ReleaseIdleConns closes the idle keep-alive connections pooled by
-// http.DefaultTransport (the transport a default New() client dispatches
-// through) so the package-wide goleak guard (leak_test.go) sees no leftover
-// transport goroutines. Wave-local helper of the M2-09 test files.
+// hook9ReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool so
+// the package-wide goleak guard (leak_test.go) sees no leftover transport
+// goroutines from stdlib/fallback transports. P2-11 note: a default New()
+// client dispatches through its OWN private transport clone — that pool is
+// released via newTestClient's t.Cleanup(c.Close) or an explicit Close in the
+// test body. Wave-local helper of the M2-09 test files.
 func hook9ReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }

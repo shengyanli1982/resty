@@ -41,10 +41,10 @@ type reqTestAPIError struct {
 }
 
 // newReqTestClient returns a Client pointed at srv (via the frozen
-// testutil_test.go helper) and registers idle-connection cleanup so the
-// package-wide goleak guard (leak_test.go) stays green: New() pools keep-alive
-// connections on http.DefaultTransport and these tests never call Close
-// (landed in M3-04), so the idle connections are closed directly.
+// testutil_test.go helper, whose P2-11 cleanup closes the client's OWN
+// private pool) and registers the GLOBAL http.DefaultTransport sweep as the
+// safety net for stdlib/fallback transports, keeping the package-wide goleak
+// guard (leak_test.go) green.
 func newReqTestClient(t *testing.T, srv *httptest.Server) *Client {
 	t.Helper()
 	c := newTestClient(t, srv)

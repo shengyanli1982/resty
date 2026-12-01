@@ -24,12 +24,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// releaseDefaultIdleConns closes the idle keep-alive connections pooled by
-// http.DefaultTransport, the transport a default New() client dispatches
-// through. Registered via t.Cleanup by every test that issues a request so
-// the package-wide goleak guard (leak_test.go) sees no leftover transport
-// goroutines. Local to this file (C-12: no testutil_test.go changes).
-func releaseDefaultIdleConns() {
+// releaseDefaultIdleConns releases idle keep-alive connections so the
+// package-wide goleak guard (leak_test.go) sees no leftover transport
+// goroutines. P2-11 migration: a New() client pools connections on its OWN
+// private transport clone, so every client that dispatched real requests is
+// passed here and closed — Close releases exactly that client's pool (it is
+// idempotent, and safe for clients that never touched the network). The
+// trailing global http.DefaultTransport sweep remains as the safety net for
+// stdlib clients and fallback-path transports that still share the global
+// pool. Local to this file (C-12: no testutil_test.go signature changes).
+func releaseDefaultIdleConns(clients ...*Client) {
+	for _, c := range clients {
+		if c != nil {
+			c.Close()
+		}
+	}
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }
 
@@ -66,10 +75,10 @@ func TestClient_SetBaseURL_RelativeJoin(t *testing.T) {
 	// The spec URL "http://x.com/api" is mapped onto the local test server;
 	// the join semantics under test are baseURL-with-path + relative URL.
 	c := New().SetBaseURL(srv.URL + "/api")
-	// A Client with the default (nil) transport dispatches through
-	// http.DefaultTransport; release the pooled connections so the
-	// package-wide goleak guard (leak_test.go) stays green.
-	t.Cleanup(releaseDefaultIdleConns)
+	// A default New() client dispatches through its OWN private transport
+	// clone (P2-11); release that pool so the package-wide goleak guard
+	// (leak_test.go) stays green.
+	t.Cleanup(func() { releaseDefaultIdleConns(c) })
 
 	resp, err := c.R().Get("/users")
 	require.NoError(t, err)
@@ -98,7 +107,7 @@ func TestClient_SetBaseURL_AbsoluteURLOverride(t *testing.T) {
 	})
 
 	c := New().SetBaseURL(baseSrv.URL)
-	t.Cleanup(releaseDefaultIdleConns)
+	t.Cleanup(func() { releaseDefaultIdleConns(c) })
 
 	// Spec: baseURL="http://x.com" + Get("http://y.com/z") -> request goes
 	// to http://y.com/z; targetSrv plays the role of y.com.
@@ -125,7 +134,7 @@ func TestClient_SetHeader_GlobalDefault(t *testing.T) {
 	})
 
 	c := New().SetBaseURL(srv.URL).SetHeader("X-A", "1")
-	t.Cleanup(releaseDefaultIdleConns)
+	t.Cleanup(func() { releaseDefaultIdleConns(c) })
 
 	// Request without X-A: the client default MUST reach the wire.
 	resp, err := c.R().Get("/default")
@@ -153,7 +162,7 @@ func TestClient_SetErrorOnNon2xx(t *testing.T) {
 	})
 
 	c := New().SetBaseURL(srv.URL).SetErrorOnNon2xx(true)
-	t.Cleanup(releaseDefaultIdleConns)
+	t.Cleanup(func() { releaseDefaultIdleConns(c) })
 
 	resp, err := c.R().Get("/missing")
 	assert.Error(t, err)
@@ -169,7 +178,7 @@ func TestClient_SetErrorOnNon2xx_False(t *testing.T) {
 	})
 
 	c := New().SetBaseURL(srv.URL).SetErrorOnNon2xx(false)
-	t.Cleanup(releaseDefaultIdleConns)
+	t.Cleanup(func() { releaseDefaultIdleConns(c) })
 
 	resp, err := c.R().Get("/missing")
 	require.NoError(t, err)
@@ -188,7 +197,7 @@ func TestClient_BodyLimit_RequestExceed(t *testing.T) {
 	})
 
 	c := New().SetBaseURL(srv.URL).SetRequestBodyLimit(10)
-	t.Cleanup(releaseDefaultIdleConns)
+	t.Cleanup(func() { releaseDefaultIdleConns(c) })
 
 	// A string body is raw pass-through bytes (11-api §3.2), exactly 20 bytes.
 	resp, err := c.R().SetBody(strings.Repeat("a", 20)).Post("/upload")
@@ -209,7 +218,7 @@ func TestClient_BodyLimit_ResponseExceed(t *testing.T) {
 	})
 
 	c := New().SetBaseURL(srv.URL).SetResponseBodyLimit(10)
-	t.Cleanup(releaseDefaultIdleConns)
+	t.Cleanup(func() { releaseDefaultIdleConns(c) })
 
 	resp, err := c.R().Get("/big")
 	require.NoError(t, err)
@@ -314,8 +323,7 @@ func TestCovClient_ConvenienceVerbs(t *testing.T) {
 		gotMethod.Store(&m)
 		w.WriteHeader(http.StatusOK)
 	})
-	c := newTestClient(t, srv)
-	t.Cleanup(releaseDefaultIdleConns)
+	c := newTestClient(t, srv) // its cleanup closes the private pool (P2-11)
 
 	verbs := []struct {
 		method string
@@ -428,4 +436,25 @@ func TestClient_ConfigSettersFrozenAfterBuild(t *testing.T) {
 
 	// Build reports the same sticky error (§6.5.5 deferred channel, T-17).
 	assert.ErrorIs(t, c.Build(), firstErr, "Build keeps returning the sticky error")
+}
+
+// TestClient_New_PrivateTransportClone is the P2-11 pin (L5 spec-review
+// P2-11, hook spec CFG-002 "调优克隆"): every New() client owns a PRIVATE
+// clone of http.DefaultTransport as its chain base — two clients never share
+// a pool, and the global DefaultTransport is never used directly, so Close
+// can no longer affect other in-process users of the global transport.
+func TestClient_New_PrivateTransportClone(t *testing.T) {
+	c1 := New()
+	c2 := New()
+
+	tr1, ok1 := c1.baseTransport.(*http.Transport)
+	tr2, ok2 := c2.baseTransport.(*http.Transport)
+	require.True(t, ok1, "New() seeds baseTransport with an *http.Transport clone (P2-11)")
+	require.True(t, ok2)
+	assert.NotSame(t, http.DefaultTransport, http.RoundTripper(tr1),
+		"the base MUST NOT be the global http.DefaultTransport itself")
+	assert.NotSame(t, tr1, tr2, "each New() client owns a SEPARATE pool (P2-11)")
+	assert.True(t, c1.ownsBaseTransport, "the New() clone is resty-owned (Close sweeps it)")
+	assert.Nil(t, c1.httpClient.Transport,
+		"httpClient.Transport stays nil until Build installs the chain")
 }

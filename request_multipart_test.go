@@ -52,12 +52,13 @@ func mpWriteTempFile(t *testing.T, name string, content []byte) string {
 	return p
 }
 
-// mpReleaseIdleConns closes the idle keep-alive connections pooled by the
-// shared http.DefaultTransport so the package-level goleak guard
+// mpReleaseIdleConns sweeps the GLOBAL http.DefaultTransport idle pool
+// (stdlib/fallback transports) so the package-level goleak guard
 // (leak_test.go TestMain) sees no leftover net/http goroutines after the
-// multipart tests. The streaming writer goroutines themselves exit once the
-// request completes or fails (task-card goleak note); the package-wide
-// guard verifies that.
+// multipart tests. P2-11 note: the New() client pools are the clients' own
+// private clones, released via newTestClient's t.Cleanup(c.Close). The
+// streaming writer goroutines themselves exit once the request completes or
+// fails (task-card goleak note); the package-wide guard verifies that.
 func mpReleaseIdleConns() {
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 }
@@ -358,4 +359,67 @@ func TestMultipart_Retry_ShortCircuits(t *testing.T) {
 	require.NotNil(t, resp, "the engine returns a placeholder response alongside the error")
 	assert.Equal(t, 0, resp.StatusCode(), "nothing was sent: no wire response exists")
 	assert.Equal(t, 0, g.snapshot().calls, "the server MUST NOT be reached")
+}
+
+// mpPanicReader is a user part Reader whose Read panics — the P2-5 probe
+// (L5 code-quality report P2-5): File.Reader/MultipartField.Reader are
+// arbitrary user code invoked by io.Copy on the multipart writer goroutine,
+// the only user-code call point outside the engine's safeCallXxx recover
+// frames. An unrecovered panic there terminates the whole process instead of
+// surfacing as a transport error from Execute.
+type mpPanicReader struct{}
+
+// Read panics with a recognizable value.
+func (mpPanicReader) Read([]byte) (int, error) { panic("mp-p25-boom") }
+
+// TestMultipart_WriterPanic_SurfacesAsError is the P2-5 regression: a
+// panicking part Reader MUST surface from Execute as a transport error
+// carrying the panic value (the writer goroutine recovers and closes the
+// pipe with "resty: multipart writer panic: ..."), the process MUST stay
+// alive and the client MUST stay usable, and the writer goroutine MUST exit
+// (goleak-clean — verified per-test here and package-wide by TestMain).
+func TestMultipart_WriterPanic_SurfacesAsError(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		// Drain the body first so the client definitely streams it: the pipe
+		// read error lands mid-transfer, deterministically aborting Do.
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	c := newTestClient(t, srv)
+
+	resp, err := c.R().
+		SetFileFromReader("f", "boom.txt", mpPanicReader{}).
+		Post("/mp-panic")
+	require.Error(t, err,
+		"the panicking part Reader MUST surface as an error, not crash the process (P2-5)")
+	require.NotNil(t, resp, "engine failures still return a Response (contract C-01)")
+	assert.Contains(t, err.Error(), "multipart writer panic",
+		"the pipe error carries the panic wrap (request_multipart.go recover)")
+	assert.Contains(t, err.Error(), "mp-p25-boom",
+		"the raw panic value travels in the error text (HK-006-style wrapping)")
+
+	// The process is alive and the client stays usable for the next request:
+	// the panic was contained on the writer goroutine, nothing is corrupted.
+	resp2, err2 := c.R().
+		SetFileFromReader("f", "fine.txt", strings.NewReader("payload")).
+		Post("/mp-after-panic")
+	require.NoError(t, err2, "the client MUST stay usable after a contained writer panic")
+	require.Equal(t, http.StatusOK, resp2.StatusCode())
+}
+
+// TestMultipart_FieldReaderPanic_SurfacesAsError pins the same P2-5 contract
+// for the MultipartField part path (writeMultipartParts' second loop).
+func TestMultipart_FieldReaderPanic_SurfacesAsError(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	c := newTestClient(t, srv)
+
+	_, err := c.R().
+		SetMultipartField("fld", "boom.txt", "text/plain", mpPanicReader{}).
+		Post("/mp-field-panic")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "multipart writer panic")
+	assert.Contains(t, err.Error(), "mp-p25-boom")
 }

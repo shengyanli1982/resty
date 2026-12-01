@@ -24,10 +24,22 @@ package resty
 //
 // A same-key override — including one replacing the built-in JSON encoder
 // — emits a single V(2) trace log line (T-38, 13-obs §2.2) carrying
-// content_type and hook_id.
+// content_type and hook_id. A nil enc is ignored with a V(1) log line
+// (P2-3), matching the nil policy of the hook registration APIs (hook spec
+// §6.1.1): the registry never holds a nil codec, so a registration typo
+// surfaces as a plain registry-miss *CodecError instead of a request-time
+// nil-dereference panic.
 func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
 	if c.built {
 		return c // frozen: post-Build registration does not take effect
+	}
+	if enc == nil {
+		// P2-3: ignore + V(1) log, aligned with the eight hook registration
+		// APIs (client_hook.go logNilHook). Storing nil would defer the
+		// mistake to the request phase, where the nil Encode call panics and
+		// surfaces as a confusing *CodecError{Panicked:true}.
+		c.logNilHook(HookIDRequestEncoder)
+		return c
 	}
 	if _, overridden := c.encoders[contentType]; overridden {
 		c.logCodecOverride("resty: encoder registration overridden", contentType, HookIDRequestEncoder)
@@ -57,10 +69,19 @@ func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
 //
 // A same-key override — including one replacing the built-in JSON decoder
 // — emits a single V(2) trace log line (T-38, 13-obs §2.2) carrying
-// content_type and hook_id.
+// content_type and hook_id. A nil dec is ignored with a V(1) log line
+// (P2-3), matching the nil policy of the hook registration APIs (hook spec
+// §6.1.1): the registry never holds a nil codec, so a registration typo
+// surfaces as a plain registry-miss *CodecError instead of a response-time
+// nil-dereference panic.
 func (c *Client) SetDecoder(contentType string, dec Decoder) *Client {
 	if c.built {
 		return c // frozen: post-Build registration does not take effect
+	}
+	if dec == nil {
+		// P2-3: ignore + V(1) log — see the SetEncoder nil guard.
+		c.logNilHook(HookIDResponseDecoder)
+		return c
 	}
 	if _, overridden := c.decoders[contentType]; overridden {
 		c.logCodecOverride("resty: decoder registration overridden", contentType, HookIDResponseDecoder)

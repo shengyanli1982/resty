@@ -162,12 +162,15 @@ func metRetryOn5xx(_ context.Context, _ *Request, resp *Response, _ error) bool 
 // alloc/op under -race instrumentation).
 func TestMetrics_RecorderNilZeroOverhead(t *testing.T) {
 	srvURL := trStartServerProcess(t)
-	t.Cleanup(releaseDefaultIdleConns) // runs BEFORE the child kill (LIFO)
 
 	nilClient := New().SetBaseURL(srvURL) // recorder deliberately NOT set
 	noop := &metNoopRecorder{}
 	noopClient := New().SetBaseURL(srvURL).SetMetricsRecorder(noop)
 	httpClient := &http.Client{}
+	// P2-11: the resty clients pool on their own transport clones — close
+	// them; the helper's global sweep covers the stdlib httpClient. Runs
+	// BEFORE the child kill (LIFO).
+	t.Cleanup(func() { releaseDefaultIdleConns(nilClient, noopClient) })
 	pingURL := srvURL + "/ping"
 
 	// Warm up all three paths so the pooled keep-alive connections exist
@@ -237,7 +240,6 @@ func TestMetrics_RequestDuration_Recorded(t *testing.T) {
 	srv := newTestServer(t, trDelayedOK) // delay keeps duration > 0 under coarse clocks
 	rec := &metRecorder{}
 	c := newTestClient(t, srv).SetMetricsRecorder(rec)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().Get("/")
 	require.NoError(t, err)
@@ -268,7 +270,6 @@ func TestMetrics_RequestCount_IncDec(t *testing.T) {
 	})
 	rec := &metRecorder{}
 	c := newTestClient(t, srv).SetMetricsRecorder(rec)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	const (
 		totalRequests = 100
@@ -312,7 +313,6 @@ func TestMetrics_RetryCount_Recorded(t *testing.T) {
 		SetRetryCount(2).
 		AddRetryCondition(metRetryOn5xx).
 		SetMetricsRecorder(rec)
-	t.Cleanup(releaseDefaultIdleConns)
 
 	resp, err := c.R().Get("/")
 	require.NoError(t, err)
@@ -353,4 +353,59 @@ func TestMetrics_ErrorCount_Recorded(t *testing.T) {
 	assert.Error(t, recErr, "RecordRequest err MUST be non-nil on the failure path (T-175 ruling)")
 	assert.Equal(t, "GET", method, "method label MUST be correct on the failure path (T-175 含正确标签)")
 	assert.Equal(t, "met.invalid", host, "host label MUST be URL.Host (13-obs §3.4; T-175 含正确标签)")
+}
+
+// metRetryHostRecorder captures the label sets of RecordRetry and
+// RecordRequest so the P2-10 single-source host assertion can compare them
+// (the loop resolves the host label once and reuses it for every retry
+// recording point — same source as the execute entry).
+type metRetryHostRecorder struct {
+	mu         sync.Mutex
+	retryHosts []string
+	reqHost    string
+}
+
+// RecordRequest snapshots the final host label.
+func (r *metRetryHostRecorder) RecordRequest(method, host string, statusCode int, duration time.Duration, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reqHost = host
+}
+
+// RecordRetry appends the retry host label.
+func (r *metRetryHostRecorder) RecordRetry(method, host string, attempt int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.retryHosts = append(r.retryHosts, host)
+}
+
+// RecordActiveRequests is unused by this probe.
+func (r *metRetryHostRecorder) RecordActiveRequests(method, host string, delta int) {}
+
+// TestMetrics_RecordRetry_HostLabelSingleSource is the P2-10 pin (L5
+// code-quality report P2-10): every RecordRetry of one logical request
+// carries the SAME host label — resolved once per logical request inside
+// executeWithRetry and reused across all scheduled retries — and the label
+// matches the execute-entry RecordRequest host (one logical request, one
+// label set; no per-retry recomputation drift).
+func TestMetrics_RecordRetry_HostLabelSingleSource(t *testing.T) {
+	srv := newFaultServer(t, metFault500, metFault500) // 500, 500, then 200
+	rec := &metRetryHostRecorder{}
+	c := newTestClient(t, srv.Server).SetMetricsRecorder(rec)
+	c.SetBackoffFunc(FixedBackoff(time.Millisecond)).
+		SetRetryCount(2).
+		AddRetryCondition(metRetryOn5xx)
+
+	resp, err := c.R().Get("/host-label")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require.Len(t, rec.retryHosts, 2, "two scheduled retries → two RecordRetry calls (T-174)")
+	assert.Equal(t, rec.retryHosts[0], rec.retryHosts[1],
+		"every retry of one logical request reports the SAME host label (P2-10)")
+	assert.Equal(t, rec.reqHost, rec.retryHosts[0],
+		"the retry host label shares the execute-entry source (metricsHostFor)")
+	assert.NotEmpty(t, rec.reqHost)
 }
