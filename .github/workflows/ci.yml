@@ -62,7 +62,7 @@ jobs:
           fi
 
   test-submodule:
-    name: Test (restycontrib/restyprom)
+    name: Test (contrib/restyprom)
     runs-on: ubuntu-latest
     needs: lint
     timeout-minutes: 10
@@ -78,7 +78,7 @@ jobs:
 
       - name: Run submodule tests (tolerant until Go files exist)
         shell: bash
-        working-directory: restycontrib/restyprom
+        working-directory: contrib/restyprom
         run: |
           if [ ! -f go.mod ]; then
             echo "::warning::Submodule go.mod not present yet, skipping."

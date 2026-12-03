@@ -4,7 +4,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/shengyanli1982/resty/restycontrib/restyprom"
+	"github.com/shengyanli1982/resty/contrib/restyprom"
 )
 
 // ExampleNewRecorder shows the basic setup: create a recorder bound to a

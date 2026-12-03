@@ -22,7 +22,7 @@ package resty
 //     true}), covered by error_codec_test.go — mapping registered here, not
 //     re-implemented.
 //   - D-28: T-54/T-55/T-56 (metrics/prom) were deferred to M3 (since
-//     landed: metrics.go, restycontrib/restyprom) — not implemented in
+//     landed: metrics.go, contrib/restyprom) — not implemented in
 //     this wave.
 //   - T-38's V(2) override-log assertion was deferred out of this wave;
 //     the log wiring and its assertion landed in M4-06

@@ -1,4 +1,4 @@
-module github.com/shengyanli1982/resty/restycontrib/restyprom
+module github.com/shengyanli1982/resty/contrib/restyprom
 
 go 1.25
 

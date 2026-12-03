@@ -24,7 +24,7 @@ package resty
 //     true}), covered by error_codec_test.go — mapping registered, not
 //     re-implemented.
 //   - D-28: T-54/T-55/T-56 (metrics/prom) were deferred to M3 (since
-//     landed: metrics.go, restycontrib/restyprom) — not implemented in
+//     landed: metrics.go, contrib/restyprom) — not implemented in
 //     this wave.
 //   - T-38: both halves are asserted here — the behavior half (custom
 //     encoder overrides the built-in) and the V(2) override-log half (the

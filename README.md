@@ -12,7 +12,7 @@ resty wraps `net/http` with a chainable API, engine-managed resource cleanup, re
 - **Codec registry** — JSON is built in; any other Content-Type is served by `Encoder`/`Decoder` registries with strict MIME routing. There is no silent fallback: an unmatched Content-Type short-circuits with a `*CodecError` instead of pretending to decode.
 - **Retries & backoff** — retry conditions (OR semantics), built-in fixed / exponential / jitter backoff, `Retry-After` respected on 429/503, replayable request bodies, pre-retry body drain, and a three-layer timeout budget (total / per-attempt / backoff cap).
 - **TraceInfo** — opt-in `net/http/httptrace` phase timing (DNS / TCP / TLS / server / TTFB / total) returned as an immutable value snapshot; zero allocation when disabled.
-- **Prometheus & ecosystem** — a zero-dependency `MetricsRecorder` interface in core, a Prometheus adapter in the separate `restycontrib/restyprom` module, and first-class integration patterns for [gs](https://github.com/shengyanli1982/gs) (graceful shutdown) and [karta](https://github.com/shengyanli1982/karta) (batch concurrency).
+- **Prometheus & ecosystem** — a zero-dependency `MetricsRecorder` interface in core, a Prometheus adapter in the separate `contrib/restyprom` module, and first-class integration patterns for [gs](https://github.com/shengyanli1982/gs) (graceful shutdown) and [karta](https://github.com/shengyanli1982/karta) (batch concurrency).
 
 ## Install
 
@@ -23,7 +23,7 @@ go get github.com/shengyanli1982/resty
 Requires **Go 1.25+**. The Prometheus adapter is a separate module, so you never download `prometheus/client_golang` unless you ask for it:
 
 ```sh
-go get github.com/shengyanli1982/resty/restycontrib/restyprom
+go get github.com/shengyanli1982/resty/contrib/restyprom
 ```
 
 ## Quick start
@@ -192,13 +192,13 @@ fmt.Println(ti.Attempt, ti.Reused, ti.WasIdle, ti.IdleTime, ti.RemoteAddr)
 
 ### Prometheus metrics (restyprom)
 
-The core package defines only the `MetricsRecorder` interface; the Prometheus implementation lives in the `restycontrib/restyprom` module. Inject a recorder and every request is measured automatically:
+The core package defines only the `MetricsRecorder` interface; the Prometheus implementation lives in the `contrib/restyprom` module. Inject a recorder and every request is measured automatically:
 
 ```go
 import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shengyanli1982/resty"
-	"github.com/shengyanli1982/resty/restycontrib/restyprom"
+	"github.com/shengyanli1982/resty/contrib/restyprom"
 )
 
 registry := prometheus.NewRegistry() // inject your own Registerer, not the DefaultRegisterer

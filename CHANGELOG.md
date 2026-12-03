@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Initial release: a minimal, resource-safe HTTP client for Go and the unified
 HTTP layer for the shengyanli1982 ecosystem. The core package has exactly one
 runtime dependency (`github.com/go-logr/logr`) beyond the standard library; the
-Prometheus adapter ships as the separate `restycontrib/restyprom` module.
+Prometheus adapter ships as the separate `contrib/restyprom` module.
 
 The v1 scope follows the feature convergence report (`04-feature-convergence`):
 **28 IN** features implemented, a **10-item OUT** boundary, and **8 v2 MAYBE**
@@ -55,7 +55,7 @@ Extension domain (F16–F23):
 Observability & ecosystem domain (F24–F28):
 
 24. logr structured logging via `SetLogger`; zero-value safe (`logr.Discard()` default, no output, no cost); logr is the only exempted runtime dependency. (F24)
-25. `MetricsRecorder` interface in core (zero dependencies) + `restycontrib/restyprom` Prometheus adapter as a separate module — accepts any `prometheus.Registerer`, fault-tolerant `registerOrReuse` registration, shared-registry safe, nil recorder = zero overhead. (F25)
+25. `MetricsRecorder` interface in core (zero dependencies) + `contrib/restyprom` Prometheus adapter as a separate module — accepts any `prometheus.Registerer`, fault-tolerant `registerOrReuse` registration, shared-registry safe, nil recorder = zero overhead. (F25)
 26. Opt-in `TraceInfo` via `Request.EnableTraceInfo()` / `Response.TraceInfo()` — DNS / TCP / TLS / server / TTFB / total phase timing plus connection metadata (attempt, reused, idle time, remote address) as an immutable value snapshot; zero allocation while disabled. (F26)
 27. `Client.Close()` lifecycle — idempotent, releases idle connections and their goroutines, subsequent requests fail fast with `ErrClientClosed`; `Client.Clone()` derives children sharing one connection pool; designed for gs graceful-shutdown registration (`sig.RegisterCancelHandles(client.Close)`). (F27)
 28. Error model — sentinel errors (`ErrClientClosed`, `ErrRetryExhausted`, `ErrBodyStreamNoRetry`, `ErrCodecNotFound`, `ErrDecoderNotFound`, `ErrEncoderNotFound`, and friends) + `%w` wrapping + typed errors (`*CodecError`, `*HookError`), all `errors.Is` / `errors.As` friendly. (F28)
@@ -96,9 +96,9 @@ registered, observable re-evaluation trigger:
 
 1. **M1 — `StandardClient()` reverse export** (expose resty's retry/hook engine as an `*http.Client`-compatible surface). Trigger: ≥2 real ecosystem needs to graft resty onto libraries that only accept `*http.Client`.
 2. **M2 — response body buffer pooling**. Trigger: pprof-proven GC hotspot; hard guards required (≤64 KiB cap, double-ended `Reset`, single-`Put` guarantee).
-3. **M3 — `restycontrib/restyjson`** (sonic/jsoniter adapter subpackage). Trigger: `encoding/json/v2` GA still insufficient plus frequent user demand.
-4. **M4 — `restycontrib/restyretry`** (callback bridge to the retry library). Trigger: demand for unified observability across resty and karta retries.
-5. **M5 — `restycontrib/restyqueue`** (workqueue async retry). Trigger: ≥2 fire-and-forget webhook projects in the ecosystem.
+3. **M3 — `contrib/restyjson`** (sonic/jsoniter adapter subpackage). Trigger: `encoding/json/v2` GA still insufficient plus frequent user demand.
+4. **M4 — `contrib/restyretry`** (callback bridge to the retry library). Trigger: demand for unified observability across resty and karta retries.
+5. **M5 — `contrib/restyqueue`** (workqueue async retry). Trigger: ≥2 fire-and-forget webhook projects in the ecosystem.
 6. **M6 — Basic/Bearer setter re-review** (F33). Resolved ahead of its trigger: implemented in v1.0.0 per the appendix ruling.
 7. **M7 — RFC 6570 URL templates**. v1 supports only simple `{name}` substitution; trigger: complex URL-building demand.
 8. **M8 — copy-on-write runtime hook registration**. Trigger: real demand for dynamically adding/removing hooks at runtime; v1 stays construction-time for the performance budget.
