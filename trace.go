@@ -134,11 +134,16 @@ func (t *clientTrace) buildClientTrace() *httptrace.ClientTrace {
 
 // snapshot computes the immutable TraceInfo value from the collected
 // timestamps (13-obs §4.4). Durations are only computed when both endpoints
-// of a phase were recorded, so hooks that never fired — the norm on reused
-// connections (DNS/TCP/TLS) or plain HTTP (TLS) — degrade to zero values
-// instead of garbage (T-135). Total is measured from GetConn to the moment
-// snapshot runs, i.e. after RoundTrip returned and the body was buffered,
-// which approximates the body-close endpoint of the SLI formula.
+// of a phase were recorded AND done > start, so hooks that never fired — the
+// norm on reused connections (DNS/TCP/TLS) or plain HTTP (TLS) — degrade to
+// zero values instead of garbage (T-135). The done > start guard (batch-C
+// C4) also covers a wall-clock stepped backwards between two hooks: the
+// stamps are UnixNano values whose monotonic reading is lost through the
+// atomic int64 store (unlike Response.Elapsed in middleware.go), so an
+// out-of-order pair degrades to 0 — the same value an unfired hook reports —
+// instead of a negative duration. Total is measured from GetConn to the
+// moment snapshot runs, i.e. after RoundTrip returned and the body was
+// buffered, which approximates the body-close endpoint of the SLI formula.
 func (t *clientTrace) snapshot() TraceInfo {
 	info := TraceInfo{
 		Reused:     t.reused,
@@ -148,23 +153,25 @@ func (t *clientTrace) snapshot() TraceInfo {
 		Attempt:    t.attempt,
 	}
 
-	if start, done := t.dnsStartAt.Load(), t.dnsDoneAt.Load(); start > 0 && done > 0 {
+	if start, done := t.dnsStartAt.Load(), t.dnsDoneAt.Load(); start > 0 && done > start {
 		info.DNSLookup = time.Duration(done - start)
 	}
-	if start, done := t.connectStartAt.Load(), t.connectDoneAt.Load(); start > 0 && done > 0 {
+	if start, done := t.connectStartAt.Load(), t.connectDoneAt.Load(); start > 0 && done > start {
 		info.TCPConnect = time.Duration(done - start)
 	}
-	if start, done := t.tlsStartAt.Load(), t.tlsDoneAt.Load(); start > 0 && done > 0 {
+	if start, done := t.tlsStartAt.Load(), t.tlsDoneAt.Load(); start > 0 && done > start {
 		info.TLSHandshake = time.Duration(done - start)
 	}
-	if ttfb, wroteReq := t.ttfbAt.Load(), t.wroteRequestAt.Load(); ttfb > 0 && wroteReq > 0 {
+	if ttfb, wroteReq := t.ttfbAt.Load(), t.wroteRequestAt.Load(); wroteReq > 0 && ttfb > wroteReq {
 		info.TTFB = time.Duration(ttfb - wroteReq)
 	}
 	// Simplified server model: the first response byte marks the end of
 	// server processing (13-obs §4.4).
 	info.Server = info.TTFB
 	if getConn := t.getConnAt.Load(); getConn > 0 {
-		info.Total = time.Duration(time.Now().UnixNano() - getConn)
+		if total := time.Now().UnixNano() - getConn; total > 0 {
+			info.Total = time.Duration(total)
+		}
 	}
 
 	return info

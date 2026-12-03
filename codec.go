@@ -28,6 +28,29 @@ type Decoder interface {
 	Decode(r io.Reader, v any) error
 }
 
+// bytesDecoder is an OPTIONAL interface a Decoder MAY implement to decode
+// straight from a buffered []byte instead of an io.Reader (decision O6).
+// decodeBody type-asserts the looked-up Decoder against it: on a hit the body
+// slice is passed directly (no bytes.Reader wrapper, no json.Decoder, no
+// internal read buffer — roughly three fewer allocations per decode); on a
+// miss the engine falls back to the Reader-based Decode path unchanged.
+//
+// The interface TYPE is unexported to keep the public API surface minimal,
+// but the METHOD name is exported so a third-party Decoder can opt in purely
+// structurally (the idiomatic Go optional-interface pattern, cf. http.Flusher
+// / http.Hijacker). A Decoder that does not implement DecodeBytes is
+// completely unaffected — the fallback is byte-for-byte the historical path.
+//
+// Contract: DecodeBytes MUST decode exactly one document from body into v and
+// return the raw decoding error (the engine wraps it as *CodecError). Because
+// it sees the whole buffer at once, an implementation is free to be STRICTER
+// than the streaming Decode — the built-in jsonDecoder (json.Unmarshal) rejects
+// trailing content after the single JSON value, whereas json.Decoder.Decode
+// would silently ignore it (see codec_json.go).
+type bytesDecoder interface {
+	DecodeBytes(body []byte, v any) error
+}
+
 // EncoderFunc adapts an ordinary function to the Encoder interface,
 // mirroring net/http.HandlerFunc.
 type EncoderFunc func(w io.Writer, v any) error

@@ -135,6 +135,12 @@ func TestUtil_AppendQuery(t *testing.T) {
 		{name: "request wins over client on conflict", u: "http://x/api", client: url.Values{"k": {"client"}}, req: url.Values{"k": {"req"}}, want: "http://x/api?k=req"},
 		{name: "merged params sorted", u: "http://x/api", client: url.Values{"a": {"1"}}, req: url.Values{"b": {"2"}}, want: "http://x/api?a=1&b=2"},
 		{name: "existing query uses ampersand", u: "http://x/api?z=0", client: url.Values{"a": {"1"}}, req: nil, want: "http://x/api?z=0&a=1"},
+		// batch-C C3 (RFC 3986 §3.5): the fragment MUST stay the last
+		// component — appending after "#frag" would silently swallow the
+		// parameters into the fragment (server-side RawQuery stays empty).
+		{name: "query lands before fragment", u: "http://x/p#frag", client: nil, req: url.Values{"a": {"1"}}, want: "http://x/p?a=1#frag"},
+		{name: "existing query and fragment", u: "http://x/p?x=1#frag", client: url.Values{"a": {"1"}}, req: nil, want: "http://x/p?x=1&a=1#frag"},
+		{name: "empty fragment stays last", u: "http://x/p#", client: nil, req: url.Values{"a": {"1"}}, want: "http://x/p?a=1#"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

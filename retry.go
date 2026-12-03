@@ -60,7 +60,11 @@ import (
 //  1. runAttempt → (resp, err); HK-004 is evaluated afterwards under the
 //     still-live attempt context (evaluateRetryConditions with the
 //     notifyPanic closure bridging c.notifyPanic for HK-006).
-//  2. No retry decision → return (resp, err) unchanged.
+//  2. No retry decision → return (resp, err) unchanged. On EVERY final
+//     return the attempt cancel is settled via releaseAttemptCancel: a
+//     streaming final response carries it to the user (heldCancel, fired by
+//     the wrapped RawBody's Close — P0 streaming-timeout fix), everything
+//     else cancels immediately.
 //  3. Retry budget exhausted (attempt > maxRetries) → the final error (when
 //     non-nil) is wrapped as "%w: %w" with ErrRetryExhausted so errors.Is
 //     reaches both the sentinel and the root cause (T-156, 11-api §7.4
@@ -75,7 +79,11 @@ import (
 //  6. Drain and close the previous response body (drainAndClose, ≤256 KiB —
 //     connection reuse, T-141/T-142; idempotent when the attempt pipeline
 //     already closed it; in streaming mode this is the only closer since
-//     the response is discarded instead of handed to the user).
+//     the response is discarded instead of handed to the user). The drain
+//     runs under the STILL-LIVE attempt context and only afterwards is the
+//     cancel invoked (I6): draining a canceled connection cannot consume
+//     the body and destroys the reuse of every streamed retry round (hook
+//     spec §5.4.6).
 //  7. Backoff: d = backoffFunc(attempt, resp, err) (nil → DefaultBackoff);
 //     a parsable Retry-After wins with max(retryAfter, d) (15-eco §2.3).
 //  8. Wait under withRetryTimeout: select on the timer vs the capped wait
@@ -123,7 +131,7 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 		r.attempt = 1
 		attemptCtx, cancelAttempt := c.newAttemptContext(ctx, r)
 		resp, err := runAttempt(attemptCtx)
-		cancelAttempt()
+		releaseAttemptCancel(r, resp, cancelAttempt)
 		return resp, err
 	}
 
@@ -158,9 +166,9 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 			notifyPanic = func(recovered any) { c.notifyPanic(attemptCtx, r, recovered) }
 		}
 		shouldRetry := evaluateRetryConditions(attemptCtx, r, resp, err, notifyPanic)
-		cancelAttempt()
 
 		if !shouldRetry {
+			releaseAttemptCancel(r, resp, cancelAttempt)
 			return resp, err
 		}
 		// Step 12 caps, left to right: budget, then total context.
@@ -168,6 +176,7 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 			// Retries exhausted while the conditions still ask for one:
 			// mark the final error (T-156). A nil error stays nil — a
 			// non-2xx response is not an engine failure (contract C-01).
+			releaseAttemptCancel(r, resp, cancelAttempt)
 			if err != nil {
 				return resp, fmt.Errorf("%w: %w", ErrRetryExhausted, err)
 			}
@@ -177,6 +186,7 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 			// Total context expired/canceled: stop retrying and return the
 			// attempt result as-is (step 14); a canceled attempt already
 			// carries context.Canceled/DeadlineExceeded in err (T-68).
+			releaseAttemptCancel(r, resp, cancelAttempt)
 			return resp, err
 		}
 		// HK-010 replaced the request Body without installing GetBody: the
@@ -193,15 +203,26 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 			c.logger.Error(
 				errors.New("resty: retries disabled: request Body replaced without GetBody (HK-010)"),
 				"resty: retries disabled: request Body replaced without GetBody")
+			releaseAttemptCancel(r, resp, cancelAttempt)
 			return resp, err
 		}
 
 		// Step 13a: drain and close the previous response body before the
 		// next attempt (≤256 KiB, connection reuse; idempotent when the
-		// attempt cleanup already closed it).
+		// attempt cleanup already closed it). The drain MUST run while the
+		// attempt context is still LIVE (I6): net/http returns a connection
+		// to the pool only when its body was consumed under the request's
+		// context — draining after cancelAttempt fails on the canceled
+		// connection and destroys the reuse of every streamed retry round
+		// (hook spec §5.4.6 "排水与复用").
 		if resp != nil && resp.rawResponse != nil {
 			drainAndClose(resp.rawResponse.Body)
 		}
+		// The attempt is now fully settled (HK-004 evaluated, the discarded
+		// body drained): release its context. A discarded response never
+		// travels to the user, so only the final-return paths above can
+		// transfer the cancel (releaseAttemptCancel).
+		cancelAttempt()
 
 		// Step 13b: backoff, with the server's Retry-After hint winning as
 		// max(retryAfter, backoff) when parsable (15-eco §2.3, T-159).
@@ -274,6 +295,28 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 	}
 }
 
+// releaseAttemptCancel settles the per-attempt context on a FINAL return of
+// the retry loop (the response travels back through execute to the user). A
+// streaming-mode final response that reached the wire (SetDoNotParseResponse
+// with a live rawResponse) TRANSFERS the CancelFunc onto resp.heldCancel
+// instead of firing it: net/http binds resp.Body readability to the wire
+// request's context, so canceling here would silently truncate the RawBody
+// the user is about to read (12-perf §3.1 streaming row: the engine MUST NOT
+// close; 04-conv F08: ownership transfer). The held cancel — joined by the
+// total-timeout cancel at execute's tail — is fired by the wrapped RawBody's
+// Close (heldCancelBody, response_body.go; wiring: middleware.go execute
+// tail); the WithTimeout deadline itself is
+// preserved and keeps bounding the read window (11-api §8.4). Every other
+// final response (buffered mode, engine failures that never reached the
+// wire) cancels immediately, as before the transfer existed.
+func releaseAttemptCancel(r *Request, resp *Response, cancelAttempt context.CancelFunc) {
+	if r.doNotParseResponse && resp != nil && resp.rawResponse != nil {
+		resp.heldCancel = append(resp.heldCancel, cancelAttempt)
+		return
+	}
+	cancelAttempt()
+}
+
 // retryReason renders the reason field of the Info retry line (13-obs §2.2/
 // §2.3): the error that drove the HK-004 decision when the attempt failed,
 // otherwise the response status line — condition-driven retries on
@@ -297,8 +340,9 @@ func retryReason(resp *Response, err error) string {
 // context value (1-based r.attempt, gated by the D-21 injection switch and
 // read back via AttemptFromContext, T-162) and the requestTimeout layer
 // (withAttemptTimeout, contract C-03). The caller MUST invoke the returned
-// CancelFunc once the attempt (and its HK-004 evaluation) is done; it is
-// never nil.
+// CancelFunc once the attempt (and its HK-004 evaluation) is done — or, on a
+// streaming final return, transfer it to the response
+// (releaseAttemptCancel); it is never nil.
 func (c *Client) newAttemptContext(ctx context.Context, r *Request) (context.Context, context.CancelFunc) {
 	if contextValuesEnabled(c) || hasAnyHook(c, r) {
 		// D-21: the attempt value shares the injection gate with

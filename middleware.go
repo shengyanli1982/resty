@@ -166,7 +166,18 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	ctx = injectRequestValues(ctx, c, r)
 
 	ctx, cancelTotal := withTotalTimeout(ctx, c)
-	defer cancelTotal()
+	// The total cancel fires from this defer on EVERY exit except the
+	// streaming final-return path: there the tail below transfers it onto
+	// the response (totalCancelHeld) so the handed-off RawBody stays
+	// readable, and its Close fires the cancel (P0 streaming-timeout fix,
+	// 12-perf §3.1). The flag is written before the return is reached, so
+	// the deferred check sees the settled value.
+	totalCancelHeld := false
+	defer func() {
+		if !totalCancelHeld {
+			cancelTotal()
+		}
+	}()
 
 	// runAttempt is the single-attempt pipeline (10-arch §7). Per hook spec
 	// §5.1.2 the per-attempt chain is encode(HK-008) → HK-001 → HK-010 →
@@ -396,7 +407,7 @@ func (r *Request) execute(method, url string) (*Response, error) {
 				// per the §2.3 whitelist.
 				v1.Info("resty: request",
 					"method", method,
-					"url", httpReq.URL.String(),
+					"url", redactedURLString(httpReq.URL),
 					"body_size", len(r.bodyBytes),
 					"content_type", httpReq.Header.Get("Content-Type"))
 			}
@@ -533,6 +544,33 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	// final UNDECODED response plus any engine-level attempt error. ===
 	resp, err := c.executeWithRetry(ctx, r, runAttempt)
 
+	// === Streaming cancel-ownership transfer (P0 streaming-timeout fix) ===
+	// net/http binds the handed-off RawBody's readability to the wire
+	// request's LIVE context, so a streaming final response MUST NOT have
+	// its timeout contexts canceled at execute's return — that used to
+	// silently truncate every subsequent read (partial data, err == nil,
+	// status 200; 12-perf §3.1 streaming row: the engine MUST NOT close nor
+	// invalidate the body). The total cancel joins the per-attempt cancel
+	// the retry loop already transferred (releaseAttemptCancel), and the
+	// wrapped body's Close fires them all (heldCancelBody — the user-facing
+	// ownership contract, 04-conv F08). The WithTimeout deadlines are
+	// PRESERVED (11-api §8.4): the budget covers the whole read window,
+	// expiring a body read too slowly, and a body never closed is released
+	// at the latest when the deadline fires. Error returns carrying a live
+	// streaming response (retry exhaustion, HK-002 short-circuit,
+	// errorOnNon2xx) are wrapped as well: the caller MUST check RawBody()
+	// and close it there too (RawBody GoDoc). The wrapper allocates on this
+	// streaming path only — the buffered hot path stays untouched (12-perf
+	// §6.2).
+	if r.doNotParseResponse && resp.rawResponse != nil {
+		resp.heldCancel = append(resp.heldCancel, cancelTotal)
+		totalCancelHeld = true
+		resp.rawResponse.Body = &heldCancelBody{
+			ReadCloser: resp.rawResponse.Body,
+			cancels:    resp.heldCancel,
+		}
+	}
+
 	// === Post-loop final-response processing (hook spec §5.1.2 step 14) ===
 	// The decode stage (HK-009), HK-011 and the SetErrorOnNon2xx decision all
 	// run ONCE here, after the retry loop exits — never per attempt (P1-2 fix;
@@ -551,6 +589,13 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	if err == nil && c.errorOnNon2xx && resp.rawResponse != nil {
 		if sc := resp.rawResponse.StatusCode; sc < 200 || sc > 299 {
 			err = errors.New("resty: unexpected response status: " + resp.rawResponse.Status)
+			// Honest skip flag (batch-C C2): the status error short-circuits
+			// the step-14b decode — the short-circuit ORDER is the specified
+			// behavior (hook spec §5.1.2 step 14a) and stays untouched — so
+			// HK-009 never runs and HK-011 never fires; DecodeSkipped() MUST
+			// report the skipped decode (HK-011 contract, spec §4.1.1) instead
+			// of a dishonest false.
+			resp.decodeSkipped = true
 		}
 	}
 
@@ -651,13 +696,15 @@ func (r *Request) execute(method, url string) (*Response, error) {
 // the slice, so it stays on the caller's stack.
 //
 // When enabled, the logical request ID (shared by all retry attempts) and
-// the UTC start time are always injected; the client name and the engine
-// logger keep their per-value zero-cost omissions (the getters report the
-// same results when the keys are absent).
+// the UTC start time are always injected together in one *engineValues behind
+// a single context key (decision O4); the client name and the engine logger
+// keep their per-value zero-cost omissions (the getters report the same
+// results when the keys are absent).
 //
-// Value types are fixed by the context.go contract: string / time.Time (UTC)
-// / string / logr.Logger (injected via logr.NewContext so third-party code
-// reading logr.FromContext observes the same logger).
+// Value types are fixed by the context.go contract: *engineValues (request ID
+// + UTC start time) / string (client name) / logr.Logger (injected via
+// logr.NewContext so third-party code reading logr.FromContext observes the
+// same logger).
 func injectRequestValues(ctx context.Context, c *Client, r ...*Request) context.Context {
 	var req *Request
 	if len(r) > 0 {
@@ -666,8 +713,17 @@ func injectRequestValues(ctx context.Context, c *Client, r ...*Request) context.
 	if !contextValuesEnabled(c) && !hasAnyHook(c, req) {
 		return ctx
 	}
-	ctx = context.WithValue(ctx, ctxKeyRequestID, nextRequestID())
-	ctx = context.WithValue(ctx, ctxKeyStartedAt, time.Now().UTC())
+	// O4: the request ID and the UTC start time travel together in one heap
+	// struct behind a single context key, collapsing the two historical
+	// valueCtx layers into one — a hooked request pays one WithValue plus one
+	// &engineValues allocation (and nextRequestID's FormatUint string) instead
+	// of two WithValue calls with two separate boxings. The attempt context
+	// (retry.go newAttemptContext) is deliberately NOT merged: per-attempt
+	// freshness is the T-162 contract.
+	ctx = context.WithValue(ctx, ctxKeyEngineValues, &engineValues{
+		id:        nextRequestID(),
+		startedAt: time.Now().UTC(),
+	})
 	if c.name != "" {
 		ctx = context.WithValue(ctx, ctxKeyClientName, c.name)
 	}
@@ -727,8 +783,9 @@ func (r *Request) resolveURL(rawURL string) string {
 // appendQuery encodes the merged query parameters onto u. Request-level
 // values win over client-level defaults for the same key (mirrors the
 // dst-wins header merge, T-97). The separator degrades from "?" to "&" when
-// u already carries a query. With no parameters u is returned unchanged and
-// without allocating (B1 budget).
+// u already carries a query, and a fragment stays the LAST component — the
+// parameters are spliced in before '#' (RFC 3986 §3.5). With no parameters
+// u is returned unchanged and without allocating (B1 budget).
 func appendQuery(u string, clientParams, reqParams url.Values) string {
 	if len(clientParams) == 0 && len(reqParams) == 0 {
 		return u
@@ -752,10 +809,20 @@ func appendQuery(u string, clientParams, reqParams url.Values) string {
 	if encoded == "" {
 		return u
 	}
-	if strings.Contains(u, "?") {
-		return u + "&" + encoded
+	// A fragment MUST stay the last component (RFC 3986 §3.5; batch-C C3):
+	// appending after "#frag" would silently swallow the parameters into the
+	// fragment (server-side RawQuery stays empty), so the query is spliced in
+	// BEFORE the fragment. The fragment-free path keeps its former
+	// byte-identical output (strings.Cut reports hasFrag == false).
+	base, frag, hasFrag := strings.Cut(u, "#")
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
 	}
-	return u + "?" + encoded
+	if hasFrag {
+		frag = "#" + frag
+	}
+	return base + sep + encoded + frag
 }
 
 // encodeBody routes a pending r.body value through the Encoder registered
@@ -928,7 +995,20 @@ func bufferResponseBodyTruncated(raw *http.Response, limit int64) ([]byte, bool,
 		if size > maxResponseBodyPrealloc {
 			size = maxResponseBodyPrealloc
 		}
-		buf.Grow(int(size)) // size <= 1 MiB: the int conversion is 32-bit safe
+		// O2 (batch D perf): Grow covers the payload PLUS bytes.MinRead so
+		// ReadFrom's internal grow(MinRead) always succeeds by reslicing —
+		// one allocation instead of the historical small-buffer + growSlice
+		// regrowth (same preallocation shape as stdlib io.ReadAll). size is
+		// already capped by limit/maxResponseBodyPrealloc, so the +MinRead
+		// stays within 1 MiB + 512 B even for a hostile Content-Length; the
+		// int conversion remains 32-bit safe.
+		buf.Grow(int(size) + bytes.MinRead)
+	} else {
+		// Unknown length (ContentLength < 0 with no limit): preseed the
+		// ReadFrom minimum so the first internal grow reslices instead of
+		// allocating (still a single allocation, mirroring io.ReadAll's
+		// 512-byte start).
+		buf.Grow(bytes.MinRead)
 	}
 	if _, err := buf.ReadFrom(src); err != nil {
 		return nil, false, err
@@ -957,7 +1037,19 @@ func (c *Client) decodeBody(contentType string, body []byte, v any) error {
 	if cerr != nil {
 		return cerr
 	}
-	if decErr := dec.Decode(bytes.NewReader(body), v); decErr != nil {
+	// O6: prefer the optional []byte fast path when the looked-up Decoder
+	// implements bytesDecoder (the built-in jsonDecoder does) — it passes the
+	// buffer straight to json.Unmarshal, skipping the bytes.Reader +
+	// json.Decoder + internal read buffer that the Reader path allocates. A
+	// third-party Decoder without DecodeBytes falls back to the unchanged
+	// Reader wrap, so custom codecs are completely unaffected.
+	var decErr error
+	if bd, ok := dec.(bytesDecoder); ok {
+		decErr = bd.DecodeBytes(body, v)
+	} else {
+		decErr = dec.Decode(bytes.NewReader(body), v)
+	}
+	if decErr != nil {
 		key, _ := codecKey(contentType)
 		return &CodecError{Op: "decode", ContentType: key, Err: decErr}
 	}
@@ -968,7 +1060,8 @@ func (c *Client) decodeBody(contentType string, body []byte, v any) error {
 // engine recover guard (hook spec §4.3.3 HK-009 row, §4.3.5, §5.1.2 step
 // 14b). Layered-frame pattern mirroring the hook_engine.go safeCallXxx
 // family: the normal path pays a single open-coded defer and allocates
-// nothing (G-08). decodeBody's only panic source is the dec.Decode call —
+// nothing (G-08). decodeBody's only panic sources are the codec calls —
+// bd.DecodeBytes (O6 fast path) or dec.Decode (Reader fallback);
 // lookupDecoder, codecKey and bytes.NewReader are panic-free — so guarding
 // this frame is equivalent to guarding the codec call itself, while
 // decodeBody's unit-tested three-argument signature stays intact.
@@ -1012,9 +1105,11 @@ func (c *Client) safeDecodeBody(ctx context.Context, req *Request, contentType s
 //
 // The body consumed is resp.body, which already reflects any HK-002
 // SetBodyOverride (§3.2.2, §4.1.1 HK-002 "SetBodyOverride MUST 影响 HK-009 的
-// 解码输入"). ctx is execute's live total context (the per-attempt contexts are
-// already canceled when the loop returns), which never carried the attempt
-// key — so each decode branch re-injects the FINAL attempt value via
+// 解码输入"). ctx is execute's live total context (buffered-mode per-attempt
+// contexts are already canceled when the loop returns; a streaming final
+// response holds its cancels until RawBody.Close and never decodes), which
+// never carried the attempt key — so each decode branch re-injects the FINAL
+// attempt value via
 // withDecodeAttemptValue before HK-009/HK-011 run, restoring the §4.2.1
 // attempt-key contract post-loop (N-1). The injection is D-21-gated and
 // decode-branch-only: the zero-hook path and a skipped decode pay no
@@ -1065,6 +1160,11 @@ func (c *Client) decodeFinalResponse(ctx context.Context, r *Request, resp *Resp
 			resp.decodeSkipped = true // unbound target (hook spec §6.3.5)
 		}
 	default:
+		// Not a success response: Result() reads nil — mirrors the 2xx
+		// branch's r.error_ = nil (11-api §4.3 slot rule; batch-C C1). Without
+		// this reset a dual-slot binding leaked the never-decoded SetResult
+		// pointer through the resp.decoded gate the error-slot decode opens.
+		r.result = nil
 		if r.error_ != nil {
 			decoded = true
 			ctx = c.withDecodeAttemptValue(ctx, r) // N-1: §4.2.1 attempt key
@@ -1154,11 +1254,18 @@ func metricsHostFor(r *Request) string {
 // (13-obs §2.3): the wire URL of the built native request when an attempt
 // reached the build stage, otherwise the resolved target URL (early failures
 // — encode, HK-001 short-circuit, build errors — never build a wire request).
+// Userinfo credentials are masked on BOTH arms (redactedURLString, 13-obs
+// §2.5; batch-C C5) so a "http://user:pass@host" base URL never reaches the
+// log; a userinfo-free URL renders byte-identical.
 func finalRequestURL(r *Request) string {
 	if rr := r.rawRequest; rr != nil && rr.URL != nil {
-		return rr.URL.String()
+		return redactedURLString(rr.URL)
 	}
-	return r.resolveURL(r.url)
+	resolved := r.resolveURL(r.url)
+	if u, err := url.Parse(resolved); err == nil && u.User != nil {
+		return redactedURLString(u)
+	}
+	return resolved
 }
 
 // renderDebugResponse renders the debug-mode response summary as a single

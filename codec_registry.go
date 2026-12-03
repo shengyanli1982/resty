@@ -33,10 +33,18 @@ func codecKey(contentType string) (key string, ok bool) {
 // normalized lookup key, or the raw input when parsing failed (debugging
 // context).
 //
-// The lookup itself is allocation-free; mime.ParseMediaType allocates its
-// parameter map internally (stdlib behavior, document semantics take
-// priority per plan M1-04).
+// Allocation profile (O1, batch D): registry keys are canonical lowercase
+// parameter-free strings, so a raw exact-match probe hits the same map entry
+// the parsed lookup would and returns allocation-free. Only the fallback
+// normalization pays mime.ParseMediaType's internal parameter map (stdlib
+// behavior, document semantics take priority per plan M1-04).
 func lookupEncoder(m map[string]Encoder, contentType string) (Encoder, *CodecError) {
+	// Fast path: canonical contentType (the overwhelmingly common wire form,
+	// e.g. "application/json") skips ParseMediaType entirely. Semantics are
+	// identical to the parsed route — same map, same key.
+	if enc, found := m[contentType]; found {
+		return enc, nil
+	}
 	key, ok := codecKey(contentType)
 	if ok {
 		if enc, found := m[key]; found {
@@ -64,6 +72,12 @@ func lookupEncoder(m map[string]Encoder, contentType string) (Encoder, *CodecErr
 // fallback) so callers can always distinguish "no decoder registered" from
 // "decode failed".
 func lookupDecoder(m map[string]Decoder, contentType string) (Decoder, *CodecError) {
+	// Fast path: canonical contentType (the overwhelmingly common wire form,
+	// e.g. "application/json") skips ParseMediaType entirely. Semantics are
+	// identical to the parsed route — same map, same key (see lookupEncoder).
+	if dec, found := m[contentType]; found {
+		return dec, nil
+	}
 	key, ok := codecKey(contentType)
 	if ok {
 		if dec, found := m[key]; found {

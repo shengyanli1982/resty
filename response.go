@@ -1,6 +1,7 @@
 package resty
 
 import (
+	"context"
 	"net/http"
 	"time"
 )
@@ -60,7 +61,17 @@ type Response struct {
 	// (*Request).EnableTraceInfo (snapshot wiring: M3-05, middleware.go);
 	// it stays zero-valued otherwise. Read via TraceInfo().
 	traceInfo TraceInfo
-	err       error // engine-level error (not an HTTP status error)
+	// heldCancel carries the request-context CancelFuncs transferred to a
+	// streaming final response instead of being fired by the engine (P0
+	// streaming-timeout fix; 12-perf §3.1 streaming row, 04-conv F08):
+	// net/http binds RawBody readability to the LIVE wire request context,
+	// so the per-attempt cancel (retry.go releaseAttemptCancel) and the
+	// total-timeout cancel (middleware.go execute tail) are stored here and
+	// fired together by the wrapped RawBody's Close (heldCancelBody). It
+	// stays nil on every buffered-mode response and on streaming responses
+	// discarded by the retry loop — those cancel immediately as before.
+	heldCancel []context.CancelFunc
+	err        error // engine-level error (not an HTTP status error)
 }
 
 // newResponse builds a *Response. It is unexported and reserved for the

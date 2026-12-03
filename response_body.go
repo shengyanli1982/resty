@@ -2,6 +2,7 @@ package resty
 
 import (
 	"bytes"
+	"context"
 	"io"
 )
 
@@ -75,7 +76,18 @@ func (resp *Response) Truncated() bool {
 //     buffers nor closes the body. Ownership transfers to the caller, who
 //     MUST close the returned io.ReadCloser (typically via defer) when done
 //     reading; failing to close leaks the underlying connection (04-conv
-//     F08: responsibility transfer MUST be documented; roadmap §9.9).
+//     F08: responsibility transfer MUST be documented; roadmap §9.9). When
+//     the request carries a timeout (Client/Request SetTimeout or
+//     SetTotalTimeout), the timeout's deadline covers the whole read window:
+//     reads fail with context.DeadlineExceeded once the budget is spent,
+//     and Close additionally fires the timeout contexts' CancelFuncs — the
+//     engine transfers them onto the body (heldCancelBody) instead of
+//     canceling at execute's return, so the handed-off body stays readable
+//     (12-perf §3.1, 11-api §8.4). Even when execute returned a non-nil
+//     error alongside the response (retry exhaustion, hook short-circuit,
+//     SetErrorOnNon2xx status error), the streaming body may still be open
+//     and caller-owned: callers MUST check RawBody() != nil on error paths
+//     as well and close it.
 //   - Buffered mode (default): the engine already drained and closed the
 //     body at a single defer point, so RawBody returns a closed
 //     ReadCloser. Reads fail with the stdlib client-side closed-body error
@@ -91,6 +103,33 @@ func (resp *Response) RawBody() io.ReadCloser {
 		return nil
 	}
 	return resp.rawResponse.Body
+}
+
+// heldCancelBody is the RawBody wrapper handed to the user on the streaming
+// final-return path (P0 streaming-timeout fix; 12-perf §3.1, 04-conv F08):
+// net/http binds the body's readability to the live wire-request context, so
+// the engine transfers the timeout contexts' CancelFuncs (Response.heldCancel)
+// onto the body instead of firing them before execute returns. Close closes
+// the underlying body first — releasing the connection exactly like the raw
+// body always did — and then fires every held cancel, releasing the timeout
+// contexts' resources without waiting for their deadlines. No explicit
+// idempotency guard is needed: the underlying body's Close and
+// context.CancelFunc are both safe to call more than once. Allocated on the
+// streaming final return only (middleware.go execute tail) — the buffered
+// hot path never wraps (12-perf §6.2).
+type heldCancelBody struct {
+	io.ReadCloser
+	cancels []context.CancelFunc
+}
+
+// Close closes the wrapped body and then releases the transferred request
+// contexts.
+func (b *heldCancelBody) Close() error {
+	err := b.ReadCloser.Close()
+	for _, cancel := range b.cancels {
+		cancel()
+	}
+	return err
 }
 
 // SetDoNotParseResponse enables or disables streaming mode for this request

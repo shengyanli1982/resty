@@ -99,6 +99,8 @@ func TestContext_RequestID_NonEmpty(t *testing.T) {
 		ctx := <-captured
 		assert.Equal(t, "", RequestIDFromContext(ctx),
 			"D-21 observable equivalence: without injection the getter returns the documented fallback")
+		assert.True(t, StartedAtFromContext(ctx).IsZero(),
+			"D-21 observable equivalence: without injection the start-time getter returns the zero time (O4 merged-value fallback)")
 	})
 }
 

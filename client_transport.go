@@ -48,8 +48,15 @@ func (c *Client) rejectFrozenSetter(setter, reason string) bool {
 // force on the replaced client: they are enforced by the engine around each
 // attempt via context deadlines, not via http.Client.Timeout. The injected
 // client's lifecycle belongs to the caller — Close (11-api §2.5, wired in
-// M3-04) only ever calls CloseIdleConnections on it and MUST NOT release any
-// of its other resources.
+// M3-04) only ever delegates CloseIdleConnections to its Transport and MUST
+// NOT release any of its other resources.
+//
+// A nil hc is ignored with a V(1) log line (F-B4, aligned with the
+// library-wide nil-registration policy of the hook/codec setters, P2-3): the
+// httpClient in service stays untouched — storing nil would poison the
+// client, since execute/Build, Close, Clone and SetTLSClientConfig all
+// dereference httpClient. The deferred error channel is NOT used; the client
+// stays fully usable (A7: setters never fail).
 //
 // Call it before Build (explicit or the implicit first-request build): Build
 // freezes the transport decoration chain into the httpClient present at that
@@ -61,17 +68,24 @@ func (c *Client) SetHTTPClient(hc *http.Client) *Client {
 	if c.rejectFrozenSetter("SetHTTPClient", frozenReasonTransport) {
 		return c
 	}
+	if hc == nil {
+		// F-B4: ignore + V(1) log, matching the Use(nil) / nil-codec
+		// rejection style (P2-3). The original httpClient, baseTransport
+		// and ownership flag all stay in service untouched.
+		if c.logger.V(1).Enabled() {
+			c.logger.V(1).Info("resty: nil http.Client ignored")
+		}
+		return c
+	}
 	c.httpClient = hc
 	// Capture the injected client's transport as the undecorated chain base
 	// (P0-1): a later Build wraps THIS, never a re-read of the decorated
 	// httpClient.Transport, and a Clone copies it as the clone's pristine base.
-	if hc != nil {
-		c.baseTransport = hc.Transport
-		// The base is now user-owned: Close MUST NOT sweep it directly
-		// (P2-11) — the injected client's single CloseIdleConnections
-		// delegation stays the only lifecycle operation on it (T-116).
-		c.ownsBaseTransport = false
-	}
+	c.baseTransport = hc.Transport
+	// The base is now user-owned: Close MUST NOT sweep it directly
+	// (P2-11) — the injected client's single CloseIdleConnections
+	// delegation stays the only lifecycle operation on it (T-116).
+	c.ownsBaseTransport = false
 	return c
 }
 
@@ -101,7 +115,11 @@ func (c *Client) SetTransport(rt http.RoundTripper) *Client {
 // underlying *http.Transport without touching any other field of an injected
 // http.Client (11-api §2.2, T-168). When no transport is configured yet, a
 // clone of http.DefaultTransport carrying cfg is installed — the global
-// http.DefaultTransport itself is never mutated. When a custom
+// http.DefaultTransport itself is never mutated. The same clone-first rule
+// applies when the transport in service IS the global http.DefaultTransport
+// itself (injected e.g. via SetHTTPClient, F-B3): cfg lands on a private
+// resty-owned clone and the global stays untouched; any OTHER injected
+// *http.Transport receives cfg in place (F20 pass-through). When a custom
 // non-*http.Transport RoundTripper is installed (e.g. via SetTransport), that
 // transport owns its TLS configuration and cfg is ignored, reported by a
 // logr.Error line (hook spec §6.5.1 "否则记 Error() 并忽略"; the setter still
@@ -119,6 +137,28 @@ func (c *Client) SetTLSClientConfig(cfg *tls.Config) *Client {
 	}
 	switch t := c.httpClient.Transport.(type) {
 	case *http.Transport:
+		if t == http.DefaultTransport {
+			// F-B3: the transport in service IS the global
+			// http.DefaultTransport itself (injected e.g. via
+			// SetHTTPClient(&http.Client{Transport:
+			// http.DefaultTransport})). The F20 in-place pass-through below
+			// would mutate the global — process-wide TLS pollution,
+			// contradicting this setter's own "the global
+			// http.DefaultTransport itself is never mutated" contract. Clone
+			// first and install the clone with the nil-branch semantics: a
+			// fresh resty-owned private base carrying cfg (resty created the
+			// clone ⇒ ownsBaseTransport=true, so Close's direct sweep covers
+			// its pool, P2-11). baseTransport MUST be updated as well: Build
+			// wraps baseTransport (P0-1), so leaving it at the global would
+			// rebuild the chain over the un-configured DefaultTransport and
+			// silently drop the clone.
+			cloned := t.Clone()
+			cloned.TLSClientConfig = cfg
+			c.httpClient.Transport = cloned
+			c.baseTransport = cloned
+			c.ownsBaseTransport = true
+			return c
+		}
 		t.TLSClientConfig = cfg
 		// Keep baseTransport pointing at the same *http.Transport so a Clone
 		// carries the TLS config; only needed when no setter captured it yet
@@ -271,7 +311,16 @@ func (c *Client) Build() error {
 		// does not affect chain correctness on the normal path. (The nil-wrapper
 		// panic source itself is removed by WrapTransport's nil guard, P1-1①.)
 		c.built = true
-		c.httpClient.Transport = c.buildTransport()
+		// F-B1: this is the field's ONLY runtime write — guard it with
+		// transportMu against Close's concurrent read (a Close racing the
+		// first implicit Build). The chain is composed OUTSIDE the lock
+		// (user wrapper code must not run under it); the hot path never
+		// takes the lock — httpClient.Do's read happens-after this write
+		// via buildOnce (sync.Once happens-before).
+		chain := c.buildTransport()
+		c.transportMu.Lock()
+		c.httpClient.Transport = chain
+		c.transportMu.Unlock()
 		// The transport freeze is an operator-visible state change, logged
 		// at Info V=0 (13-obs §2.2: "关键状态变化（Client 关闭、Transport
 		// 固化）"). logr.Discard() (the New default) makes this a no-op.

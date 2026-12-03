@@ -533,3 +533,40 @@ func TestCovTraceInfo_TLSPhases(t *testing.T) {
 	assert.Equal(t, time.Duration(0), ti2.TLSHandshake,
 		"a reused connection skips the TLS hooks → zero-value degradation (13-obs §4.4)")
 }
+
+// TestCovClientTrace_SnapshotClockRegression is the batch-C C4 pin: the
+// httptrace stamps are wall-clock UnixNano (the monotonic reading does not
+// survive the atomic int64 store), so a clock stepped backwards between two
+// hooks used to surface as a NEGATIVE phase duration. Every done <= start
+// pair MUST degrade to 0 — the same value a hook that never fired reports
+// (13-obs §4.4 zero-value degradation; cf. the monotonic-clock discipline of
+// Response.Elapsed in middleware.go, which the UnixNano storage cannot use).
+// Controlled stamps follow the TestCovClientTrace_AllHookClosures pattern.
+func TestCovClientTrace_SnapshotClockRegression(t *testing.T) {
+	tr := &clientTrace{attempt: 1}
+	// done < start on every phase (clock-regression form).
+	tr.dnsStartAt.Store(2_000)
+	tr.dnsDoneAt.Store(1_000)
+	tr.connectStartAt.Store(2_600)
+	tr.connectDoneAt.Store(2_000)
+	tr.tlsStartAt.Store(3_700)
+	tr.tlsDoneAt.Store(3_000)
+	tr.wroteRequestAt.Store(4_900)
+	tr.ttfbAt.Store(4_000)
+	// GetConn stamped in the future → Total would go negative as well.
+	tr.getConnAt.Store(time.Now().UnixNano() + int64(time.Hour))
+
+	info := tr.snapshot()
+	assert.Zero(t, info.DNSLookup, "a done<start pair degrades to 0, never negative (batch-C C4)")
+	assert.Zero(t, info.TCPConnect, "a done<start pair degrades to 0, never negative")
+	assert.Zero(t, info.TLSHandshake, "a done<start pair degrades to 0, never negative")
+	assert.Zero(t, info.TTFB, "a done<start pair degrades to 0, never negative")
+	assert.Zero(t, info.Server, "Server mirrors TTFB (13-obs §4.4)")
+	assert.Zero(t, info.Total, "a GetConn stamp in the future degrades Total to 0")
+
+	// done == start is the boundary of the new guard: 0 as well (unchanged
+	// semantics — the old done-start subtraction also yielded 0 there).
+	tr.dnsStartAt.Store(5_000)
+	tr.dnsDoneAt.Store(5_000)
+	assert.Zero(t, tr.snapshot().DNSLookup, "equal endpoints read 0")
+}

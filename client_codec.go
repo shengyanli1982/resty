@@ -10,7 +10,11 @@ package resty
 // strictly parsing the wire Content-Type with mime.ParseMediaType,
 // lowercasing the result and matching it exactly against the registry keys
 // (routing rules C1/C2 via lookupEncoder), so a non-canonical registration
-// key can never be hit.
+// key can never be hit on that normalized route. O1 caveat: lookupEncoder
+// first probes the raw wire value for an exact match, so a non-canonical key
+// registered against this contract MAY still hit when the wire value equals
+// it byte-for-byte — undefined behavior that MUST NOT be relied upon (only
+// canonical keys are guaranteed to hit).
 //
 // Registration belongs to the construction phase and the registry is
 // read-only at runtime (A5): registration MUST complete before the first

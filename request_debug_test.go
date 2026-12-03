@@ -92,6 +92,7 @@ type dbgLogSink struct {
 	mu           sync.Mutex
 	enabledFn    func(level int) bool
 	entries      []dbgLogEntry
+	errEntries   []dbgLogEntry
 	errCalls     int
 	enabledCalls int
 }
@@ -123,13 +124,18 @@ func (s *dbgLogSink) Info(level int, msg string, kv ...any) {
 	})
 }
 
-// Error implements logr.LogSink and counts error-level calls; the debug
-// success paths under test MUST never log at Error (13-obs §2.2: Error is
-// reserved for unrecoverable failures).
-func (s *dbgLogSink) Error(error, string, ...any) {
+// Error implements logr.LogSink and records the call verbatim (message plus
+// kv, batch-C C5: the Error-line url field is redaction-asserted) alongside
+// the historical counter; the debug success paths under test MUST never log
+// at Error (13-obs §2.2: Error is reserved for unrecoverable failures).
+func (s *dbgLogSink) Error(_ error, msg string, kv ...any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.errCalls++
+	s.errEntries = append(s.errEntries, dbgLogEntry{
+		msg: msg,
+		kvs: append([]any(nil), kv...),
+	})
 }
 
 // WithValues implements logr.LogSink; the recording sink stays the single
@@ -144,6 +150,14 @@ func (s *dbgLogSink) infoEntries() []dbgLogEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]dbgLogEntry(nil), s.entries...)
+}
+
+// errorEntries snapshots the recorded Error calls (batch-C C5: the
+// Error-line kv assertions inspect the url field through it).
+func (s *dbgLogSink) errorEntries() []dbgLogEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]dbgLogEntry(nil), s.errEntries...)
 }
 
 // counts snapshots the (info, error, enabled-gate) call counters.
@@ -573,4 +587,115 @@ func TestCurlRedactURL(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "https://api.example.com/x?b=2&a=1", curlRedactURL(u3),
 		"non-sensitive queries keep their original order and encoding")
+
+	// batch-C C5: userinfo credentials are masked whole, composing with the
+	// query redaction; the request URL is never mutated (display-only).
+	u4, err := url.Parse("https://user:pass@api.example.com/x?token=s3cr3t&page=2")
+	require.NoError(t, err)
+	assert.Equal(t, "https://<redacted>:<redacted>@api.example.com/x?token=***&page=2", curlRedactURL(u4),
+		"userinfo and sensitive-query redaction compose (13-obs §2.5)")
+	assert.Equal(t, "user:pass", u4.User.String(),
+		"the request URL MUST NOT be mutated — redaction is display-only (D-33 style)")
+
+	// Userinfo without a query: the empty-RawQuery arm masks it as well.
+	u5, err := url.Parse("https://user:pass@api.example.com/x")
+	require.NoError(t, err)
+	assert.Equal(t, "https://<redacted>:<redacted>@api.example.com/x", curlRedactURL(u5))
+}
+
+// TestRedactedURLString pins the batch-C C5 userinfo renderer (13-obs §2.5
+// whole-value caliber): the placeholder pair renders LITERALLY — routing it
+// through url.UserPassword would percent-escape the angle brackets
+// ("%3Credacted%3E") and break the "<redacted>" contract — the rest of the
+// URL stays byte-identical, a userinfo-free URL renders exactly like
+// (*url.URL).String(), and the caller's *url.URL is never mutated.
+func TestRedactedURLString(t *testing.T) {
+	u, err := url.Parse("https://user:pass@api.example.com/v1/users?page=2#frag")
+	require.NoError(t, err)
+	assert.Equal(t, "https://<redacted>:<redacted>@api.example.com/v1/users?page=2#frag",
+		redactedURLString(u), "the whole userinfo pair is replaced; query and fragment survive verbatim")
+	assert.Equal(t, "user:pass", u.User.String(), "display-only: the source URL is never mutated")
+
+	// A username without a password is masked with the same whole-value pair.
+	u2, err := url.Parse("http://user@host/p")
+	require.NoError(t, err)
+	assert.Equal(t, "http://<redacted>:<redacted>@host/p", redactedURLString(u2))
+
+	// No userinfo: byte-identical to (*url.URL).String() (zero-change).
+	u3, err := url.Parse("http://host/p?q=1#f")
+	require.NoError(t, err)
+	assert.Equal(t, u3.String(), redactedURLString(u3))
+}
+
+// TestDebug_UserinfoRedacted is the batch-C C5 end-to-end pin (13-obs §2.5):
+// URL userinfo credentials MUST NOT reach any log artifact — the V(1) request
+// summary, the V(1) completion line, the copy-paste curl command or the
+// final-failure Error line. Before the fix the header/query redaction left
+// userinfo as a bypass: "http://user:pass@host" rendered verbatim (ERC
+// arch-audit probe). The caliber is the whole-value "<redacted>" pair of
+// §2.5, rendered literally (see TestRedactedURLString).
+func TestDebug_UserinfoRedacted(t *testing.T) {
+	userinfoBase := func(srvURL string) string {
+		return strings.Replace(srvURL, "http://", "http://c5user:c5pass@", 1)
+	}
+
+	t.Run("V(1) summary and curl artifact", func(t *testing.T) {
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		sink := &dbgLogSink{enabledFn: dbgEnableV01}
+		c := New().SetBaseURL(userinfoBase(srv.URL))
+		c.SetLogger(logr.New(sink))
+		c.SetDebug(true)
+		t.Cleanup(func() { c.Close(); dbgReleaseIdleConns() })
+
+		resp, err := c.R().Get("/c5-userinfo")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		// Every url-carrying V(1) line (the debug request summary AND the
+		// "request completed" line) masks the credentials whole.
+		entries := sink.infoEntries()
+		sawURL := 0
+		for i := range entries {
+			if v, ok := entries[i].kvValue("url"); ok {
+				sawURL++
+				s := fmt.Sprintf("%v", v)
+				assert.Contains(t, s, "<redacted>:<redacted>@", "whole-value userinfo redaction (§2.5)")
+				assert.NotContains(t, s, "c5pass", "the password MUST NOT reach the log")
+				assert.NotContains(t, s, "c5user", "the username MUST NOT reach the log either (whole-value caliber)")
+			}
+		}
+		assert.GreaterOrEqual(t, sawURL, 2,
+			"the request summary and the completion line both carry the url field (13-obs §2.2/§2.3)")
+
+		curlOut, ok := dbgFindCurl(sink)
+		require.True(t, ok, "debug mode auto-enables the curl artifact (§5.3)")
+		assert.Contains(t, curlOut, "'http://<redacted>:<redacted>@",
+			"the copy-paste curl command masks userinfo (13-obs §2.5)")
+		assert.NotContains(t, curlOut, "c5pass")
+		assert.NotContains(t, curlOut, "c5user")
+		assert.NotContains(t, curlOut, "%3C", "the placeholder renders literally, not percent-escaped")
+	})
+
+	t.Run("Error line", func(t *testing.T) {
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		})
+		sink := &dbgLogSink{enabledFn: dbgEnableV01}
+		c := New().SetBaseURL(userinfoBase(srv.URL)).SetErrorOnNon2xx(true)
+		c.SetLogger(logr.New(sink))
+		t.Cleanup(func() { c.Close(); dbgReleaseIdleConns() })
+
+		_, err := c.R().Get("/c5-err")
+		require.Error(t, err, "errorOnNon2xx turns the 404 into the final failure")
+
+		errEntries := sink.errorEntries()
+		require.Len(t, errEntries, 1, "the final failure logs exactly one Error line (M3-05)")
+		v, ok := errEntries[0].kvValue("url")
+		require.True(t, ok, "the Error line carries the url field (13-obs §2.3)")
+		s := fmt.Sprintf("%v", v)
+		assert.Contains(t, s, "<redacted>:<redacted>@", "whole-value userinfo redaction (§2.5)")
+		assert.NotContains(t, s, "c5pass", "the password MUST NOT reach the Error line")
+	})
 }

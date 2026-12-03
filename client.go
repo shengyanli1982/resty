@@ -118,20 +118,21 @@ type Client struct {
 
 	// ownsBaseTransport records that baseTransport is a PRIVATE clone of
 	// http.DefaultTransport created by resty itself — New (the default base,
-	// P2-11 / hook spec CFG-002 "调优克隆") or the SetTLSClientConfig nil
-	// branch. While set, Close additionally sweeps this clone's idle
-	// connections directly: the clone may be unreachable through
-	// httpClient.CloseIdleConnections — an unbuilt client still carries a nil
-	// httpClient.Transport (the stdlib call then falls back to the GLOBAL
-	// DefaultTransport), and a built HK-007 chain whose outermost wrapper does
-	// not implement CloseIdleConnections swallows the delegation. A
-	// user-injected transport (SetTransport/SetHTTPClient) clears the flag:
-	// its lifecycle belongs to the caller (11-api §2.5), so Close MUST NOT
-	// claim ownership of it. Construction-phase write only (A5); read by
-	// Close. The clone itself is what isolates this client's connection pool
-	// from every other in-process user of the global DefaultTransport —
-	// Close can never close their idle connections (15-eco §4.1, spec-review
-	// P2-11).
+	// P2-11 / hook spec CFG-002 "调优克隆"), the SetTLSClientConfig nil
+	// branch or its DefaultTransport-identity branch (F-B3). While set,
+	// Close additionally sweeps this clone's idle connections directly: the
+	// clone may be unreachable through the transport delegation — an unbuilt
+	// client still carries a nil httpClient.Transport (Close then skips the
+	// delegation entirely, F-B2: the stdlib fallback to the GLOBAL
+	// DefaultTransport is never used), and a built HK-007 chain whose
+	// outermost wrapper does not implement CloseIdleConnections swallows the
+	// delegation. A user-injected transport (SetTransport/SetHTTPClient)
+	// clears the flag: its lifecycle belongs to the caller (11-api §2.5), so
+	// Close MUST NOT claim ownership of it. Construction-phase write only
+	// (A5); read by Close. The clone itself is what isolates this client's
+	// connection pool from every other in-process user of the global
+	// DefaultTransport — Close can never close their idle connections
+	// (15-eco §4.1, spec-review P2-11).
 	ownsBaseTransport bool
 
 	// Build state (M2-06, 12-perf §4.3): buildOnce makes Build idempotent —
@@ -144,6 +145,20 @@ type Client struct {
 	// setters, which per A5 never race the first request.
 	buildOnce sync.Once
 	built     bool
+
+	// transportMu guards the ONE runtime write of httpClient.Transport —
+	// Build's frozen-chain installation — against Close's concurrent read
+	// (F-B1: the -race-proven Close ∥ first-implicit-Build race). The hot
+	// path never takes it: execute dispatches through httpClient.Do, whose
+	// lock-free Transport read happens-after the installation via buildOnce
+	// (sync.Once happens-before), so only the cold Build/Close pair is
+	// serialized. Close reads the field itself under this lock instead of
+	// delegating to stdlib httpClient.CloseIdleConnections — the stdlib call
+	// reads the same field WITHOUT synchronization and, on a nil Transport,
+	// falls back to sweeping the GLOBAL http.DefaultTransport pool (F-B2,
+	// breaking New()'s "Close can never touch the global transport"
+	// invariant, P2-11).
+	transportMu sync.Mutex
 
 	// Deferred configuration error channel (hook spec §6.1.3/§6.5.5, T-17,
 	// M2-08): a registration rejected after the Build freeze (WrapTransport
@@ -649,28 +664,54 @@ func (c *Client) Options(url string) (*Response, error) {
 //     the job of their context (15-eco §4.1: graceful shutdown propagates
 //     gs.GetStopContext() through Request.SetContext, not through Close).
 //   - Safe to call concurrently with requests (T-117): the closed flag is
-//     atomic and every other field Close reads (httpClient, logger, name)
-//     is read-only after the construction phase (A5).
+//     atomic, and httpClient.Transport — the only field Close reads that
+//     carries a runtime write (Build's frozen-chain installation) — is read
+//     under transportMu (F-B1); logger and name stay read-only after the
+//     construction phase (A5).
 //
 // MUST NOT release anything beyond idle connections (15-eco §4.1,
 // P7/T-116): when the *http.Client was injected via SetHTTPClient its
 // lifecycle belongs to the caller — Close never closes that client
 // wholesale, never nils its Transport and never touches any of its other
-// fields; the only call made on it is CloseIdleConnections, which returns
-// immediately without waiting for in-flight requests. When the chain base is
-// resty's OWN DefaultTransport clone (P2-11, ownsBaseTransport) its idle
-// connections are swept directly as well: the stdlib delegation above can
-// miss them — an unbuilt client still carries a nil httpClient.Transport
-// (the stdlib call then falls back to the GLOBAL DefaultTransport), and a
-// built HK-007 chain whose outermost wrapper does not implement
-// CloseIdleConnections swallows the delegation. A user-injected transport is
-// never swept twice: injection clears the ownership flag, keeping exactly
-// one CloseIdleConnections delegation observable on it (T-116).
+// fields; the only lifecycle operation on it is a single
+// CloseIdleConnections delegation to its Transport, read under transportMu,
+// which returns immediately without waiting for in-flight requests. The
+// stdlib client-level delegation (httpClient.CloseIdleConnections) is
+// deliberately NOT used: it reads the Transport WITHOUT synchronization —
+// racing Build's installation (F-B1) — and on a nil Transport falls back to
+// sweeping the GLOBAL http.DefaultTransport pool (F-B2), violating New()'s
+// "Close can never touch the global transport" invariant (P2-11). An unbuilt
+// client carries a nil Transport and has dispatched zero requests, so its
+// private pool holds zero connections and Close skips the delegation
+// instead. When the chain base is resty's OWN DefaultTransport clone (P2-11,
+// ownsBaseTransport) its idle connections are swept directly as well: the
+// delegation can miss them — a nil Transport on an unbuilt client skips it,
+// and a built HK-007 chain whose outermost wrapper does not implement
+// CloseIdleConnections swallows it. A user-injected transport is never
+// swept twice: injection clears the ownership flag, keeping exactly one
+// CloseIdleConnections delegation observable on it (T-116).
 func (c *Client) Close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return // already closed: idempotent no-op (T-113)
 	}
-	c.httpClient.CloseIdleConnections()
+	// F-B1: serialize the transport read against Build's installation (the
+	// field's only runtime write) via transportMu; the hot path never takes
+	// the lock (httpClient.Do reads happen-after via buildOnce). F-B2: a nil
+	// Transport — unbuilt, zero pooled connections — skips the delegation
+	// instead of the stdlib fallback that would sweep the GLOBAL
+	// DefaultTransport pool (P2-11).
+	c.transportMu.Lock()
+	rt := c.httpClient.Transport
+	c.transportMu.Unlock()
+	if rt != nil {
+		// The same closeIdler interface check the stdlib delegation
+		// performs, on the locked read: a chain whose outermost link does
+		// not implement CloseIdleConnections swallows the call — the
+		// owned-base sweep below still covers resty's own pool (P2-11).
+		if ci, ok := rt.(interface{ CloseIdleConnections() }); ok {
+			ci.CloseIdleConnections()
+		}
+	}
 	if c.ownsBaseTransport {
 		// P2-11: release the private pool even when the delegation above
 		// could not reach it (nil or wrapper-hidden Transport). Idle-close

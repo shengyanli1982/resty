@@ -11,25 +11,43 @@ import (
 // (11-api §8.2: keys MUST be unexported and values MUST be read through the
 // exported *FromContext getters below).
 //
-// Write side (engine/middleware, same package): inject with
-// context.WithValue(ctx, ctxKeyRequestID, id) etc., storing exactly the types
-// documented on each constant; inject the logger with logr.NewContext so that
-// LoggerFromContext (a logr lookup alias) finds it.
+// Write side (engine/middleware, same package): inject the per-logical-request
+// values with a single context.WithValue(ctx, ctxKeyEngineValues, &engineValues{...})
+// (the request ID and the UTC start time travel together in one struct so the
+// hooked path stays at one valueCtx layer, decision O4); inject the per-attempt
+// number with ctxKeyAttempt and the client name with ctxKeyClientName, storing
+// exactly the types documented on each constant; inject the logger with
+// logr.NewContext so that LoggerFromContext (a logr lookup alias) finds it.
 type ctxKey int
 
 const (
-	ctxKeyRequestID  ctxKey = iota // string: logical request ID, shared by all retry attempts
-	ctxKeyAttempt                  // int: current attempt number (1-based, aligned with OnRetry)
-	ctxKeyStartedAt                // time.Time: logical request start time (UTC)
-	ctxKeyClientName               // string: Client logical name (set via Client.SetName)
+	ctxKeyEngineValues ctxKey = iota // *engineValues: logical request ID + UTC start time (shared by all retry attempts)
+	ctxKeyAttempt                    // int: current attempt number (1-based, aligned with OnRetry)
+	ctxKeyClientName                 // string: Client logical name (set via Client.SetName)
 )
+
+// engineValues carries the per-logical-request context values the engine
+// injects once in injectRequestValues (11-api §8.1/§8.2): the logical request
+// ID (shared by all retry attempts) and the UTC start time. Bundling both into
+// a single heap struct behind one context key collapses the two historical
+// valueCtx layers (request ID + start time) into one, so a hooked request pays
+// one WithValue plus one &engineValues allocation instead of two of each
+// (decision O4). The getters below read the fields back; a missing key yields
+// the same ""/zero-time fallbacks as before the merge.
+type engineValues struct {
+	id        string    // logical request ID, non-empty (T-161)
+	startedAt time.Time // logical request start time, UTC (T-163)
+}
 
 // RequestIDFromContext returns the logical request ID carried by ctx. The ID
 // is shared by all retry attempts of the same logical request. It returns ""
 // when no ID has been injected (11-api §8.2).
 func RequestIDFromContext(ctx context.Context) string {
-	v, _ := ctx.Value(ctxKeyRequestID).(string)
-	return v
+	ev, _ := ctx.Value(ctxKeyEngineValues).(*engineValues)
+	if ev == nil {
+		return ""
+	}
+	return ev.id
 }
 
 // AttemptFromContext returns the current attempt number carried by ctx
@@ -44,8 +62,11 @@ func AttemptFromContext(ctx context.Context) int {
 // It returns the zero time.Time when no start time has been injected
 // (11-api §8.2).
 func StartedAtFromContext(ctx context.Context) time.Time {
-	v, _ := ctx.Value(ctxKeyStartedAt).(time.Time)
-	return v
+	ev, _ := ctx.Value(ctxKeyEngineValues).(*engineValues)
+	if ev == nil {
+		return time.Time{}
+	}
+	return ev.startedAt
 }
 
 // ClientNameFromContext returns the logical name of the Client that issued

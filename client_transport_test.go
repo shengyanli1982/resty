@@ -661,3 +661,126 @@ func TestTransport_SetTLSClientConfig_CustomRoundTripperIgnored(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "custom-rt", resp.String())
 }
+
+// TestTransport_SetHTTPClient_NilIgnored is the F-B4 pin (V7 probe shape):
+// SetHTTPClient(nil) MUST be ignored with a V(1) log line — aligned with the
+// library-wide nil-registration policy (Use(nil), nil codec, P2-3) — keeping
+// the httpClient in service, the captured base and the ownership flag
+// untouched, and MUST NOT use the deferred error channel (A7: setters never
+// fail; the client stays fully usable). Before the fix the nil was stored
+// unconditionally, poisoning every httpClient dereference: execute/Build,
+// Close, Clone and SetTLSClientConfig all panicked (V7 probe).
+func TestTransport_SetHTTPClient_NilIgnored(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	sink := &m211LogSink{}
+	c := newTestClient(t, srv)
+	c.SetLogger(logr.New(sink))
+	original := c.httpClient
+	base := c.baseTransport
+
+	assert.Same(t, c, c.SetHTTPClient(nil), "an ignored nil keeps chaining")
+	assert.Same(t, original, c.httpClient,
+		"F-B4: the nil MUST NOT be stored — the original httpClient stays in service")
+	assert.Same(t, base, c.baseTransport, "the captured base stays untouched")
+	assert.True(t, c.ownsBaseTransport,
+		"the resty-owned base flag stays untouched (P2-11)")
+	assert.Nil(t, c.err,
+		"the nil rejection MUST NOT use the deferred error channel (A7/P2-3)")
+
+	// The V(1) notice fired (P2-3 style, Use(nil) precedent).
+	var sawNilNotice bool
+	for _, e := range sink.snapshotEntries() {
+		if !e.isError && e.level == 1 && e.msg == "resty: nil http.Client ignored" {
+			sawNilNotice = true
+		}
+	}
+	assert.True(t, sawNilNotice,
+		"the ignored nil MUST be reported via a V(1) logr line (P2-3)")
+
+	// The client stays fully usable: the request dispatches through the
+	// ORIGINAL httpClient (V7: no panic, normal response).
+	resp, err := c.R().Get("/after-nil")
+	require.NoError(t, err, "F-B4: requests MUST keep working after SetHTTPClient(nil)")
+	assert.Equal(t, "ok", resp.String())
+
+	// Every httpClient-dereferencing lifecycle path stays panic-free (V7).
+	require.NotPanics(t, func() {
+		clone := c.Clone()
+		assert.NotNil(t, clone.httpClient, "the clone derives from the intact httpClient")
+	}, "Clone MUST NOT panic after SetHTTPClient(nil) (F-B4)")
+	require.NotPanics(t, c.Close, "Close MUST NOT panic after SetHTTPClient(nil) (F-B4)")
+
+	// SetTLSClientConfig on a fresh unbuilt nil-injected client: the poisoned
+	// nil httpClient made the type switch dereference panic before the fix.
+	c2 := New()
+	c2.SetHTTPClient(nil)
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec // test-only minimal TLS config
+	require.NotPanics(t, func() {
+		assert.Same(t, c2, c2.SetTLSClientConfig(cfg))
+	}, "SetTLSClientConfig MUST NOT panic after SetHTTPClient(nil) (F-B4)")
+	tr, ok := c2.httpClient.Transport.(*http.Transport)
+	require.True(t, ok, "the nil branch installed a DefaultTransport clone carrying cfg")
+	assert.Same(t, cfg, tr.TLSClientConfig)
+}
+
+// TestTransport_SetTLSClientConfig_InjectedDefaultTransportNotMutated is the
+// F-B3 pin: injecting the GLOBAL http.DefaultTransport (via SetHTTPClient)
+// and then calling SetTLSClientConfig MUST NOT mutate the global — before the
+// fix the case-*http.Transport in-place pass-through wrote cfg (the audit
+// probe: InsecureSkipVerify=true) onto the process-wide DefaultTransport,
+// contradicting this setter's own "the global http.DefaultTransport itself is
+// never mutated" contract. The fix clones first and installs the clone with
+// the nil-branch semantics: cfg lands on a private resty-owned base while the
+// global's TLSClientConfig stays exactly as the stdlib left it. No wire
+// request is issued, so no connection cleanup is needed.
+func TestTransport_SetTLSClientConfig_InjectedDefaultTransportNotMutated(t *testing.T) {
+	c := New()
+	c.SetHTTPClient(&http.Client{Transport: http.DefaultTransport})
+	require.Same(t, http.DefaultTransport, c.baseTransport,
+		"precondition: SetHTTPClient captured the global as the chain base")
+	require.False(t, c.ownsBaseTransport,
+		"precondition: a user-injected base is not resty-owned (P2-11)")
+
+	dt, ok := http.DefaultTransport.(*http.Transport)
+	require.True(t, ok, "this pin requires the stock *http.Transport global")
+	// Stdlib lazy-init note (go1.26, empirically verified): the first
+	// Clone()/request through the global transport runs net/http's http2
+	// self-configuration (onceSetNextProtoDefaults), replacing a nil
+	// TLSClientConfig with the stdlib's own &tls.Config{NextProtos:["h2",
+	// "http/1.1"]} — New() above already triggered it via its private base
+	// clone. The pin is therefore NOT "TLSClientConfig stays nil" but
+	// "SetTLSClientConfig leaves the global pointer AND its fields
+	// untouched": the pre-fix defect replaced the pointer wholesale with
+	// cfg (audit V-probe: global InsecureSkipVerify turned true).
+	before := dt.TLSClientConfig
+
+	// The pollution detector: had the global been mutated, every TLS
+	// connection in the process would silently skip verification.
+	cfg := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // pollution detector only; never used on the wire
+	assert.Same(t, c, c.SetTLSClientConfig(cfg))
+
+	assert.Same(t, before, dt.TLSClientConfig,
+		"F-B3: the global http.DefaultTransport's TLSClientConfig MUST stay untouched")
+	if before != nil {
+		assert.False(t, before.InsecureSkipVerify,
+			"F-B3: the global TLS config MUST NOT skip verification (the audit-probe pollution)")
+	}
+	assert.NotSame(t, cfg, dt.TLSClientConfig,
+		"F-B3: cfg MUST never be installed on the global DefaultTransport")
+
+	// cfg took effect on a private resty-owned clone, installed BOTH as the
+	// transport in service and as the undecorated chain base — so a later
+	// Build wraps the configured clone instead of dropping it (P0-1).
+	cloned, ok := c.baseTransport.(*http.Transport)
+	require.True(t, ok, "the clone is installed as the undecorated base (P0-1)")
+	assert.NotSame(t, dt, cloned, "the base MUST be a private clone, never the global")
+	assert.Same(t, cfg, cloned.TLSClientConfig,
+		"cfg lands on the clone (11-api §2.2 pass-through semantics)")
+	assert.Same(t, c.baseTransport, c.httpClient.Transport,
+		"the clone is the transport in service: Build MUST wrap it, not the global")
+	assert.True(t, c.ownsBaseTransport,
+		"resty created the clone ⇒ Close's direct sweep owns its pool (P2-11)")
+}

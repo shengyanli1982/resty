@@ -108,9 +108,11 @@ func callRetryConditionGuarded(cond RetryConditionFunc, ctx context.Context, req
 // response header (F12, 15-eco §2.3). It understands exactly the two formats
 // defined by RFC 9110 §10.2.3:
 //
-//   - delay-seconds: a non-negative integer, e.g. "120" → 120s. Values that
-//     would overflow time.Duration saturate to its maximum instead of
-//     wrapping negative.
+//   - delay-seconds: a non-negative integer, e.g. "120" → 120s. Parsed
+//     values that would overflow time.Duration saturate to its maximum
+//     instead of wrapping negative; an input beyond the int64 range fails
+//     strconv parsing and falls back to the configured backoff like any
+//     other unparsable text.
 //   - HTTP-date: e.g. "Wed, 21 Oct 2026 07:28:00 GMT", parsed with
 //     http.ParseTime (covers IMF-fixdate, RFC 850 and ANSI C asctime,
 //     RFC 9110 §5.6.7) → the duration until that instant; a date in the

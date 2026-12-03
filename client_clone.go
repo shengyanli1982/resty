@@ -31,9 +31,16 @@ import (
 //     registration and (from M2 on) hook registration on the clone never
 //     affect the parent, and vice versa.
 //   - The lifecycle is fresh: the clone starts open even if the parent was
-//     closed, and closing either client does not affect the other. The clone's
-//     buildOnce/built are also fresh (unconsumed), so the clone builds its own
-//     chain lazily on its first request.
+//     closed, and the open/closed flags stay independent — closing one
+//     client never fails the other's requests. The connection pool, however,
+//     is NOT independent: it lives on the shared underlying Transport base
+//     (T-94 refined, "shared underlying Transport pool"), so either client's
+//     Close sweeps that pool's idle connections and thereby releases the
+//     other client's idle keep-alive connections too — by design; the
+//     survivor transparently re-dials on its next request, and in-flight
+//     requests are never interrupted (15-eco §4.1). The clone's
+//     buildOnce/built are also fresh (unconsumed), so the clone builds its
+//     own chain lazily on its first request.
 //
 // Clone belongs to the construction phase (A5): call it before issuing
 // requests on the clone, never concurrently with in-flight requests on the

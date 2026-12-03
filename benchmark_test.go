@@ -12,7 +12,7 @@ package resty
 //	B6  BenchmarkZeroHookDispatch       8 dispatch entries, zero Hook     allocs == 0 (hard assert)
 //	B7  BenchmarkFiveHooks_Get          GET + 5 named no-op hooks         allocs − B1 == 0 (dispatch adds none)
 //	B8  BenchmarkTransportWrapper       GET + 1 passthrough HK-007        tracking only (no redline)
-//	B9  BenchmarkCodec_Registry_Lookup  lookupDecoder table hit           target 0; exemption 1 (mime.ParseMediaType)
+//	B9  BenchmarkCodec_Registry_Lookup  lookupDecoder table hit           target 0 (ACHIEVED, O1 fast-path); assert ≤ 1
 //	B10 BenchmarkRequestBuilder_Chain   10 chained setters                tracking only (no redline)
 //	    BenchmarkStdlibBaseline_Get     bare net/http control on the same server
 //	    BenchmarkNoHooks_Overhead       D-23 hard assert: resty − stdlib allocs delta ≤ 6 (CI-decidable)
@@ -653,12 +653,14 @@ func BenchmarkTransportWrapper(b *testing.B) {
 
 // BenchmarkCodec_Registry_Lookup is B9 (14-testing §5.1 auxiliary): the
 // lookupDecoder table hit for the built-in "application/json" decoder.
-// Target allocs == 0 with ONE known exemption (M2-15 task card):
-// mime.ParseMediaType unconditionally allocates its parameter map (Go stdlib
-// mime/mediatype.go, "params = make(map[string]string)"), so a successful
-// lookup costs exactly 1 alloc until the stdlib changes; a measured 1 is a
-// PASS with exemption, > 1 is a regression. Hard-asserted (≤ 1) via
-// testing.AllocsPerRun so the redline is CI-decidable.
+// Target allocs == 0 — ACHIEVED by the O1 exact-match fast-path (batch D):
+// a canonical contentType hits the registry before mime.ParseMediaType runs,
+// so the historical M2-15 exemption (ParseMediaType unconditionally allocates
+// its parameter map — Go stdlib mime/mediatype.go, "params =
+// make(map[string]string)") no longer applies to this benchmark. The hard
+// assertion stays ≤ 1 via testing.AllocsPerRun so the parsed fallback
+// (parameters/mixed case, 1 alloc with exemption) also passes CI-decidably
+// while > 1 remains a regression.
 func BenchmarkCodec_Registry_Lookup(b *testing.B) {
 	client := New() // built-in JSON codec registered (T-93)
 	decoders := client.decoders

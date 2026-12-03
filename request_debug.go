@@ -79,6 +79,9 @@ func (r *Request) EnableCurlOutput() *Request {
 //
 //   - Sensitive header values (sensitiveHeaders) are replaced with
 //     "<redacted>".
+//   - URL userinfo credentials render as "<redacted>:<redacted>@" (13-obs
+//     §2.5; batch-C C5) — the copy-paste command never carries the real
+//     password.
 //   - Sensitive URL query values — keys containing token/key/secret,
 //     case-insensitive substring match (13-obs §2.5 SHOULD) — are replaced
 //     with "***"; the rest of the URL renders byte-identical.
@@ -166,24 +169,48 @@ func curlTruncateAtRuneBoundary(body []byte, limit int) int {
 	return cut
 }
 
-// curlRedactURL renders u for the curl output with sensitive query values
-// masked (13-obs §2.5 SHOULD: token/key/secret query parameters render as
-// "***"). Only RawQuery is ever touched and only when a sensitive key is
-// actually present, so every other byte of the URL — including the original
-// query encoding and parameter order of non-sensitive pairs — survives
-// verbatim for copy-and-paste fidelity. The request's own URL is never
-// mutated (display-only redaction, D-33 style).
+// curlRedactURL renders u for the curl output with sensitive parts masked
+// (13-obs §2.5): userinfo credentials are replaced whole with the
+// "<redacted>:<redacted>@" pair (redactedURLString; batch-C C5), and query
+// values whose key contains token/key/secret (case-insensitive substring
+// match, SHOULD) render as "***". Only RawQuery is ever rewritten in place,
+// and only when a sensitive key is actually present, so every other byte of
+// the URL — including the original query encoding and parameter order of
+// non-sensitive pairs — survives verbatim for copy-and-paste fidelity. The
+// request's own URL is never mutated (display-only redaction, D-33 style).
 func curlRedactURL(u *url.URL) string {
 	if u.RawQuery == "" {
-		return u.String()
+		return redactedURLString(u)
 	}
 	redacted := redactQueryValues(u.RawQuery)
 	if redacted == u.RawQuery {
-		return u.String()
+		return redactedURLString(u)
 	}
 	shallow := *u
 	shallow.RawQuery = redacted
-	return shallow.String()
+	return redactedURLString(&shallow)
+}
+
+// redactedURLString renders u for display with any userinfo credentials
+// replaced by the whole-value "<redacted>:<redacted>" pair (13-obs §2.5 —
+// the header and query redaction alone left URL userinfo as a bypass into
+// the V(1) log lines, the final-failure Error line and the curl artifact;
+// batch-C C5). The URL is reassembled from a shallow copy with User dropped
+// because routing the placeholder through url.UserPassword would percent-
+// escape its angle brackets ("%3Credacted%3E"), breaking the literal
+// "<redacted>" caliber of §2.5. Display-only: u itself is never mutated, and
+// a userinfo-free URL renders byte-identical to u.String().
+func redactedURLString(u *url.URL) string {
+	if u.User == nil {
+		return u.String()
+	}
+	shallow := *u
+	shallow.User = nil
+	// shallow.String() renders the full URL minus the userinfo; splice the
+	// redacted pair back in right after the "scheme://" authority prefix.
+	prefix := u.Scheme + "://"
+	return prefix + redactedPlaceholder + ":" + redactedPlaceholder + "@" +
+		strings.TrimPrefix(shallow.String(), prefix)
 }
 
 // redactQueryValues replaces the value of every sensitive "key=value" pair

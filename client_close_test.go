@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"runtime"
 	"strconv"
 	"strings"
@@ -545,4 +546,101 @@ func TestClient_Close_InjectedTransportSingleSweep(t *testing.T) {
 	c.Close()
 	assert.Equal(t, int32(1), rt.closeIdleCalls.Load(),
 		"exactly one CloseIdleConnections delegation reaches the injected transport (T-116/P2-11)")
+}
+
+// TestClient_Close_UnbuiltNeverSweepsGlobalPool is the F-B2 pin (V5 probe
+// shape): an UNBUILT resty.New() client — zero requests issued, so its
+// httpClient.Transport is still nil and its private pool holds zero
+// connections — MUST NOT sweep the GLOBAL http.DefaultTransport idle pool on
+// Close, upholding New()'s GoDoc invariant "Close can never touch the global
+// transport" (P2-11). Before the fix Close delegated to stdlib
+// httpClient.CloseIdleConnections, whose nil-Transport fallback swept the
+// global pool and killed unrelated raw-http keep-alive connections. The
+// probe observes pool state through httptrace GotConn.Reused on bare
+// http.DefaultClient GETs; the closing control group proves the probe can
+// actually observe a sweep.
+func TestClient_Close_UnbuiltNeverSweepsGlobalPool(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	// Global-pool hygiene for the package goleak guard: the bare GETs below
+	// pool their connections on http.DefaultTransport.
+	t.Cleanup(wrcReleaseIdleConns)
+
+	// rawGet issues a bare GET through the GLOBAL DefaultTransport and
+	// reports whether the connection was served from the global idle pool
+	// (httptrace GotConn.Reused).
+	rawGet := func() bool {
+		var reused bool
+		trace := &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+		}
+		req, err := http.NewRequestWithContext(
+			httptrace.WithClientTrace(context.Background(), trace),
+			http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		return reused
+	}
+
+	// Establish one idle connection in the GLOBAL pool: the first GET dials,
+	// the second proves the pool reuses it absent any interference.
+	require.False(t, rawGet(), "baseline: the first bare GET MUST dial a fresh connection")
+	require.True(t, rawGet(), "baseline: the pooled global connection MUST be reused")
+
+	// Action under test: an unbuilt resty client is closed — zero requests
+	// were ever issued, so httpClient.Transport is nil.
+	unbuilt := New()
+	require.Nil(t, unbuilt.httpClient.Transport, "precondition: the client was never built")
+	require.True(t, unbuilt.ownsBaseTransport, "precondition: New() owns its private base clone (P2-11)")
+	unbuilt.Close()
+
+	assert.True(t, rawGet(),
+		"F-B2: an unbuilt client's Close MUST NOT sweep the GLOBAL DefaultTransport idle pool (P2-11)")
+
+	// Control group: a REAL global sweep is observable through the same
+	// probe — proving the assertion above can detect the pollution.
+	dt, ok := http.DefaultTransport.(*http.Transport)
+	require.True(t, ok, "the control group requires the stock *http.Transport global")
+	dt.CloseIdleConnections()
+	assert.False(t, rawGet(),
+		"control: after a real global sweep the next bare GET MUST dial again")
+}
+
+// TestConcurrency_CloseRacesFirstRequestBuild is the F-B1 pin (V8 probe
+// shape): Close() on a COLD client concurrent with its FIRST request — the
+// one that triggers the implicit Build — MUST stay free of data races under
+// -race. Before the fix Build's frozen-chain installation (the only runtime
+// write of httpClient.Transport, client_transport.go) raced the stdlib's
+// lock-free read of the same field inside Close's
+// httpClient.CloseIdleConnections delegation. The transportMu pair (Build
+// write / Close read) serializes the two; 200 cold-start iterations make the
+// window reliably observable for the race detector.
+func TestConcurrency_CloseRacesFirstRequestBuild(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	const iterations = 200 // V8 probe shape: ≥200 cold Close ∥ first-Get races
+	for range iterations {
+		c := New().SetBaseURL(srv.URL)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); c.Close() }()
+		// The request outcome is deliberately unconstrained: Close's CAS may
+		// land first (ErrClientClosed) or the request may complete — the pin
+		// is the ABSENCE of a race report, not the winner (T-117 semantics).
+		go func() { defer wg.Done(); _, _ = c.R().Get("/race") }()
+		wg.Wait()
+		// Deterministic sweep for the package goleak guard: a Get that beat
+		// Close's CAS may pool an idle connection on the private base AFTER
+		// Close's sweep already ran (Close never interrupts in-flight
+		// requests, 15-eco §4.1), so release the iteration pool here.
+		if tr, ok := c.baseTransport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 }

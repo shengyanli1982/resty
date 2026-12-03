@@ -1302,6 +1302,34 @@ func TestMiddleware_DecodeBody_Errors(t *testing.T) {
 		require.False(t, ce.NotFound)
 		require.Error(t, ce.Err, "the raw codec error stays accessible via Err/Unwrap")
 	})
+
+	t.Run("trailing garbage rejected by the O6 fast path", func(t *testing.T) {
+		// O6 ruling: decodeBody routes "application/json" through the built-in
+		// jsonDecoder's DecodeBytes (json.Unmarshal), which is STRICTER than
+		// the historical Reader path — a single valid document followed by
+		// trailing content is a parse error, wrapped as *CodecError (not a
+		// registry miss). This pins the engine-level behavior of the semantic
+		// change so it can never silently drift back to the lenient Decode.
+		var target map[string]any
+		err := c.decodeBody("application/json", []byte(`{"name":"gopher"} garbage`), &target)
+
+		var ce *CodecError
+		require.True(t, errors.As(err, &ce), "trailing garbage MUST surface as *CodecError (C4)")
+		require.Equal(t, "decode", ce.Op)
+		require.Equal(t, "application/json", ce.ContentType)
+		require.False(t, ce.NotFound, "the decoder IS registered — this is a parse failure, not a miss")
+		require.Error(t, ce.Err)
+		require.Contains(t, ce.Err.Error(), "after top-level value",
+			"the wrapped error must be the json.Unmarshal trailing-content diagnostic")
+	})
+
+	t.Run("valid document decodes through the fast path", func(t *testing.T) {
+		// Positive control for the O6 fast path: a well-formed document still
+		// decodes cleanly through DecodeBytes (the if-branch of decodeBody).
+		var target map[string]any
+		require.NoError(t, c.decodeBody("application/json", []byte(`{"name":"gopher"}`), &target))
+		require.Equal(t, "gopher", target["name"])
+	})
 }
 
 // TestMiddleware_InjectRequestValues_Logger covers the logger arm of the D-21
@@ -1400,4 +1428,177 @@ func TestMiddleware_NewRequestFailure_ClosesMultipartPipe(t *testing.T) {
 	// had it stayed open, the writer goroutine would park forever — assert
 	// the goroutine table is already back at the baseline (goleak).
 	goleak.VerifyNone(t)
+}
+
+// ---------------------------------------------------------------------------
+// batch-C minor fixes (2026-12-03 ERC audit): C1 dual-slot Result() leak on
+// non-2xx, C2 honest DecodeSkipped on the errorOnNon2xx short-circuit,
+// C3 fragment-aware query append, C5 userinfo redaction at the log seam.
+// ---------------------------------------------------------------------------
+
+// TestMiddleware_Non2xxDualSlots_ResultReadsNil is the batch-C C1 pin (11-api
+// §4.3): on a non-2xx response with BOTH decode slots bound, the error slot
+// decodes while the result slot MUST read nil — before the fix the
+// resp.decoded gate opened by the successful error decode exposed the
+// never-decoded SetResult pointer (V6 audit probe: Result() returned a non-nil
+// pointer nothing was ever decoded into).
+func TestMiddleware_Non2xxDualSlots_ResultReadsNil(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"msg":"nope"}`))
+	})
+	midCloseIdleConns(t)
+	c := newTestClient(t, srv)
+
+	var res struct {
+		Value string `json:"value"`
+	}
+	var errTarget struct {
+		Msg string `json:"msg"`
+	}
+	resp, err := c.R().SetResult(&res).SetError(&errTarget).Get("/c1-dual")
+	require.NoError(t, err, "errorOnNon2xx is off: a 4xx is not an engine error (C-01)")
+	require.NotNil(t, resp)
+
+	require.NotNil(t, resp.Error(), "the error slot decodes on non-2xx (hook spec §6.3.5)")
+	require.Same(t, &errTarget, resp.Error())
+	require.Equal(t, "nope", errTarget.Msg, "the error body reached the bound target")
+	require.Nil(t, resp.Result(),
+		"the result slot was never decoded on non-2xx: Result() MUST read nil (batch-C C1, 11-api §4.3)")
+	require.Empty(t, res.Value, "nothing was ever decoded into the result target")
+}
+
+// TestMiddleware_Non2xxSingleResultSlot_ReadsNil pins the pre-existing
+// single-binding semantics the batch-C C1 slot reset MUST NOT change:
+// SetResult alone on a non-2xx response decodes nothing — Result() reads nil
+// and the skipped decode is reported (no slot is bound for the status class,
+// hook spec §6.3.5 / §4.1.1 HK-009 "未绑定目标").
+func TestMiddleware_Non2xxSingleResultSlot_ReadsNil(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"value":"v"}`))
+	})
+	midCloseIdleConns(t)
+	c := newTestClient(t, srv)
+
+	var res struct {
+		Value string `json:"value"`
+	}
+	resp, err := c.R().SetResult(&res).Get("/c1-single")
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Nil(t, resp.Result(), "non-2xx never decodes into the result slot (11-api §4.3)")
+	require.True(t, resp.DecodeSkipped(),
+		"no slot is bound for the status class → the decode is skipped and reported (hook spec §6.3.5)")
+	require.Empty(t, res.Value)
+	require.Nil(t, resp.Error())
+}
+
+// TestMiddleware_ErrorOnNon2xx_DecodeSkippedIsHonest is the batch-C C2 pin
+// (Orchestrator ruling 2026-12-03): hook spec §5.1.2 step 14a keeps the
+// SetErrorOnNon2xx short-circuit BEFORE the decode — the status error, the
+// empty SetError slot and the absent HK-011 dispatch are SPECIFIED behavior
+// and stay untouched — but the skipped decode MUST be reported honestly:
+// DecodeSkipped() reads true on the short-circuit path (HK-011 contract, spec
+// §4.1.1: DecodeSkipped==true ⇔ HK-011 never fires). Before the fix it read
+// false even though HK-009 never ran (V9 audit probe). The control arm pins
+// the unchanged non-short-circuit semantics.
+func TestMiddleware_ErrorOnNon2xx_DecodeSkippedIsHonest(t *testing.T) {
+	notFoundJSON := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"msg":"nope"}`))
+	}
+
+	t.Run("short-circuit reports skipped", func(t *testing.T) {
+		srv := newTestServer(t, notFoundJSON)
+		midCloseIdleConns(t)
+		c := newTestClient(t, srv).SetErrorOnNon2xx(true)
+
+		var errTarget struct {
+			Msg string `json:"msg"`
+		}
+		resp, err := c.R().SetError(&errTarget).Get("/c2-short")
+		require.Error(t, err, "errorOnNon2xx: a non-2xx MUST return the status error (T-98)")
+		require.NotNil(t, resp)
+		require.Equal(t, http.StatusNotFound, resp.StatusCode(),
+			"the Response stays authoritative for the status")
+		require.Nil(t, resp.Error(),
+			"step 14a short-circuits the decode: the SetError slot stays empty (specified order, hook spec §5.1.2)")
+		require.Empty(t, errTarget.Msg, "nothing was decoded into the error target")
+		require.True(t, resp.DecodeSkipped(),
+			"the short-circuited decode MUST be reported honestly (batch-C C2, HK-011 contract §4.1.1)")
+		require.Nil(t, resp.Result())
+	})
+
+	t.Run("control: no short-circuit decodes normally", func(t *testing.T) {
+		srv := newTestServer(t, notFoundJSON)
+		midCloseIdleConns(t)
+		c := newTestClient(t, srv) // errorOnNon2xx stays off
+
+		var errTarget struct {
+			Msg string `json:"msg"`
+		}
+		resp, err := c.R().SetError(&errTarget).Get("/c2-control")
+		require.NoError(t, err, "errorOnNon2xx off: a 4xx is not an engine error (T-99)")
+		require.NotNil(t, resp)
+		require.NotNil(t, resp.Error(), "the error slot decodes on the non-short-circuit path")
+		require.Same(t, &errTarget, resp.Error())
+		require.Equal(t, "nope", errTarget.Msg)
+		require.False(t, resp.DecodeSkipped(), "a decode that ran MUST NOT report skipped")
+	})
+}
+
+// TestMiddleware_QueryParamWithFragment is the batch-C C3 end-to-end pin
+// (RFC 3986 §3.5): a target URL carrying a fragment MUST still deliver
+// SetQueryParam values as the real wire query — before the fix appendQuery
+// appended after "#frag", silently swallowing the parameters into the
+// fragment (server-side RawQuery stayed empty; ERC arch-audit probe).
+func TestMiddleware_QueryParamWithFragment(t *testing.T) {
+	var mu sync.Mutex
+	gotQuery, gotPath := "", ""
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		gotPath = r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	midCloseIdleConns(t)
+	c := newTestClient(t, srv)
+
+	resp, err := c.R().SetQueryParam("a", "1").Get("/p#frag")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, "a=1", gotQuery,
+		"the parameter MUST reach the server as the real query, not inside the fragment (batch-C C3)")
+	require.Equal(t, "/p", gotPath, "the fragment never travels on the wire; the path stays clean")
+}
+
+// TestMiddleware_FinalRequestURL_UserinfoRedacted pins both arms of the
+// batch-C C5 fix at the log-rendering seam (13-obs §2.5): URL userinfo
+// credentials MUST NOT reach the url field of the V(1)/Error log lines —
+// neither from the built wire request nor from the pre-build resolved target
+// URL. A userinfo-free URL renders byte-identical (zero-change regression).
+func TestMiddleware_FinalRequestURL_UserinfoRedacted(t *testing.T) {
+	c := New().SetBaseURL("http://c5user:c5pass@api.example.com")
+	r := c.R()
+	r.url = "/users"
+	require.Equal(t, "http://<redacted>:<redacted>@api.example.com/users", finalRequestURL(r),
+		"the pre-build fallback arm masks userinfo (batch-C C5)")
+
+	r.rawRequest = httptest.NewRequest(http.MethodGet, "http://c5user:c5pass@wire.example/built?q=1", nil)
+	require.Equal(t, "http://<redacted>:<redacted>@wire.example/built?q=1", finalRequestURL(r),
+		"the built wire URL masks userinfo (13-obs §2.5)")
+
+	plain := New().SetBaseURL("http://api.example.com")
+	pr := plain.R()
+	pr.url = "/users"
+	require.Equal(t, "http://api.example.com/users", finalRequestURL(pr),
+		"a userinfo-free URL renders byte-identical (zero-change regression)")
 }

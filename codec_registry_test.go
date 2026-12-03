@@ -113,3 +113,38 @@ func TestCodec_EncoderLookup_UnparsableContentType(t *testing.T) {
 		})
 	}
 }
+
+// TestCodec_ExactMatchFastPath pins the O1 fast-path (batch D perf): a
+// canonical Content-Type — the exact form registry keys are documented to
+// use (11-api §2.4) — hits the map before any mime.ParseMediaType call, so
+// the hot lookup is allocation-free. Both lookup directions are asserted,
+// each with a zero-allocation redline via testing.AllocsPerRun (the parsed
+// route historically cost 1 alloc for the stdlib parameter map — the M2-15
+// exemption B9 tracks). Fast-path MISS behavior is unchanged and stays
+// covered by TestCodec_MimeParseMediaType_StripParams /
+// TestCodec_CaseInsensitive (miss → parsed hit) and the NotFound tests
+// (miss → miss).
+func TestCodec_ExactMatchFastPath(t *testing.T) {
+	c := New()
+	const contentType = "application/json"
+	encoders, decoders := c.encoders, c.decoders
+
+	enc, ce := lookupEncoder(encoders, contentType)
+	require.Nil(t, ce, "the canonical key must hit the encoder registry")
+	require.Equal(t, jsonEncoder{}, enc, "must route to the registered application/json encoder")
+
+	dec, ce := lookupDecoder(decoders, contentType)
+	require.Nil(t, ce, "the canonical key must hit the decoder registry")
+	require.Equal(t, jsonDecoder{}, dec, "must route to the registered application/json decoder")
+
+	if avg := testing.AllocsPerRun(1000, func() {
+		_, _ = lookupEncoder(encoders, contentType)
+	}); avg != 0 {
+		t.Errorf("lookupEncoder exact-match fast-path allocated %.2f allocs/op, want 0 (O1)", avg)
+	}
+	if avg := testing.AllocsPerRun(1000, func() {
+		_, _ = lookupDecoder(decoders, contentType)
+	}); avg != 0 {
+		t.Errorf("lookupDecoder exact-match fast-path allocated %.2f allocs/op, want 0 (O1)", avg)
+	}
+}
