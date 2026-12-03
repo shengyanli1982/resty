@@ -84,10 +84,16 @@ func (resp *Response) Truncated() bool {
 //     engine transfers them onto the body (heldCancelBody) instead of
 //     canceling at execute's return, so the handed-off body stays readable
 //     (12-perf §3.1, 11-api §8.4). Even when execute returned a non-nil
-//     error alongside the response (retry exhaustion, hook short-circuit,
-//     SetErrorOnNon2xx status error), the streaming body may still be open
-//     and caller-owned: callers MUST check RawBody() != nil on error paths
-//     as well and close it.
+// error alongside the response (retry exhaustion, hook short-circuit,
+// SetErrorOnNon2xx status error), the streaming body may still be open
+// and caller-owned: callers MUST check RawBody() != nil on error paths
+// as well and close it. On cancellation paths, however — execute
+// returning context.Canceled/DeadlineExceeded after the total context or
+// its parent died mid-request — the engine may have ALREADY closed the
+// streaming body (the retry loop drains and closes a discarded attempt
+// response before its backoff wait, and a dead total context ends that
+// wait): check the returned error before consuming the body; such a body
+// reports the stdlib closed-body read error instead of streaming data.
 //   - Buffered mode (default): the engine already drained and closed the
 //     body at a single defer point, so RawBody returns a closed
 //     ReadCloser. Reads fail with the stdlib client-side closed-body error

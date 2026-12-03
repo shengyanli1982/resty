@@ -644,3 +644,87 @@ func TestConcurrency_CloseRacesFirstRequestBuild(t *testing.T) {
 		}
 	}
 }
+
+// TestBuild_AfterClose_RefusesInstall is the deterministic F-B pin: Build()
+// on a closed, never-built client MUST refuse to install the transport
+// chain and report ErrClientClosed. Without the fix (the closed re-check
+// inside Build's transportMu section) the install proceeded silently, the
+// chain's idle pool escaped Close's sweep forever — the Close∥Build leak
+// window — and Build returned nil, misreporting a usable client. The
+// refusal keeps one error identity with the execute entry check
+// (ErrClientClosed, 11-api §2.5) and is sticky on the deferred error
+// channel like every recorded rejection.
+func TestBuild_AfterClose_RefusesInstall(t *testing.T) {
+	c := New()
+	require.Nil(t, c.httpClient.Transport, "precondition: cold client, no chain installed yet")
+	c.Close()
+
+	err := c.Build()
+	require.ErrorIs(t, err, ErrClientClosed,
+		"F-B: Build on a closed client MUST refuse the installation and report the entry-check sentinel")
+	require.Nil(t, c.httpClient.Transport,
+		"F-B: a refused install MUST leave the chain un-installed — an installed chain escapes the Close sweep (the leak)")
+	// Sticky on the deferred error channel: every later Build() reports the
+	// same refusal (the recordDeferredError first-error-wins discipline).
+	require.ErrorIs(t, c.Build(), ErrClientClosed,
+		"F-B: the refusal is sticky — the second Build returns it as well")
+	// Execute stays on the entry-check fast path (one error identity).
+	_, err = c.R().Get("http://resty.invalid/x")
+	require.ErrorIs(t, err, ErrClientClosed,
+		"requests after Close keep failing fast (T-114; 11-api §2.5)")
+}
+
+// TestConcurrency_CloseRacesFirstRequest_NoEscapedChain is the F-B race
+// pin: Close() ∥ the FIRST request (the implicit Build), N cold rounds —
+// every request MUST either succeed or return ErrClientClosed (T-117
+// semantics), and whenever the outcome IS ErrClientClosed the transport
+// chain MUST NOT have been installed: that outcome can now also arise from
+// Build's under-lock refusal (Close's CAS won the window), and a refused
+// install is exactly what keeps the connection pool from escaping the
+// Close sweep. goleak note: the package-wide TestMain guard covers
+// goroutine-level leaks, but an escaped idle pool only self-heals at
+// IdleConnTimeout — far beyond goleak's retry window — so the direct
+// Transport probe is the precise per-round pin; the deterministic
+// baseTransport sweep of the success rounds (the established
+// TestConcurrency_CloseRacesFirstRequestBuild pattern) keeps the package
+// guard clean.
+func TestConcurrency_CloseRacesFirstRequest_NoEscapedChain(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	const iterations = 200
+	for range iterations {
+		c := New().SetBaseURL(srv.URL)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); c.Close() }()
+		var getErr error
+		go func() {
+			defer wg.Done()
+			_, getErr = c.R().Get("/race")
+		}()
+		wg.Wait()
+
+		switch {
+		case getErr == nil:
+			// The request beat the CAS: the chain was installed and Close's
+			// locked read swept it (scenario ② of the Build timing closure).
+		case errors.Is(getErr, ErrClientClosed):
+			// Either the execute entry check or Build's under-lock refusal —
+			// both MUST leave the chain un-installed (F-B core invariant).
+			require.Nil(t, c.httpClient.Transport,
+				"F-B: an ErrClientClosed outcome MUST NOT carry an installed chain — an installed chain escapes the Close sweep")
+		default:
+			require.NoError(t, getErr,
+				"the outcome MUST be success or ErrClientClosed — nothing else (T-117 semantics)")
+		}
+
+		// Deterministic sweep for the package goleak guard (see the test
+		// comment): a Get that beat Close's CAS may pool an idle connection
+		// AFTER Close's sweep ran.
+		if tr, ok := c.baseTransport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}

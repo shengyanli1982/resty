@@ -319,6 +319,47 @@ func (c *Client) Build() error {
 		// via buildOnce (sync.Once happens-before).
 		chain := c.buildTransport()
 		c.transportMu.Lock()
+		// F-B (Close ∥ first-Build sweep escape): re-check the lifecycle
+		// flag under the SAME lock Close reads Transport under, and refuse
+		// the installation when the client died while the chain was being
+		// composed. Without this guard, a Close whose CAS landed between
+		// execute's entry check and this point reads Transport == nil,
+		// skips the sweep and completes; the install then proceeds, the
+		// request succeeds, its connection parks in the idle pool and NO
+		// one sweeps it (2 resident goroutines per connection leak until
+		// IdleConnTimeout self-heals).
+		//
+		// Timing closure — both sides serialize on transportMu, so exactly
+		// one of the following holds for every interleaving of Close's CAS
+		// against this critical section:
+		//  ① Close's CAS precedes this closed-read: closed reads true, the
+		//    chain is NOT installed; Close's own locked read saw Transport
+		//    nil and skipped the sweep. A refused install opens no
+		//    connection, so nothing leaks, and execute surfaces
+		//    ErrClientClosed (the entry-check sentinel, 11-api §2.5 —
+		//    "requests after Close MUST fail" keeps one error identity).
+		//  ② This closed-read precedes the CAS: the chain is installed;
+		//    Close's locked read then happens after this critical section
+		//    released the lock, observes the chain and sweeps it — the
+		//    pre-F-B behavior, unchanged. (A CAS landing between this read
+		//    and the write below is still inside Build's critical section,
+		//    so Close blocks on the lock and reads the installed chain.)
+		// ③ An already-built client never re-enters this Do body
+		//    (buildOnce idempotence, T-102): existing clients — including
+		//    built-then-closed ones, whose Close sweep already ran — are
+		//    unaffected.
+		//
+		// The refusal is recorded on the sticky deferred error channel
+		// (first error wins, the recordDeferredError discipline) so every
+		// later Build() call and the racing execute() report the same
+		// sentinel the execute entry check returns.
+		if c.closed.Load() {
+			c.transportMu.Unlock()
+			if c.err == nil {
+				c.err = ErrClientClosed
+			}
+			return
+		}
 		c.httpClient.Transport = chain
 		c.transportMu.Unlock()
 		// The transport freeze is an operator-visible state change, logged
@@ -333,8 +374,9 @@ func (c *Client) Build() error {
 			"client_name", c.name,
 		)
 	})
-	// The freeze itself has no failure condition in v1; the only error Build
-	// can report is the sticky deferred configuration error (T-17), which
-	// also makes the implicit build in middleware execute short-circuit.
+	// The freeze itself has no failure condition in v1; the only errors Build
+	// can report are the sticky deferred configuration error (T-17) and the
+	// F-B closed-client refusal (ErrClientClosed) — both also make the
+	// implicit build in middleware execute short-circuit.
 	return c.err
 }

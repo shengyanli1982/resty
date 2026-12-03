@@ -14,6 +14,7 @@ package resty
 //	B8  BenchmarkTransportWrapper       GET + 1 passthrough HK-007        tracking only (no redline)
 //	B9  BenchmarkCodec_Registry_Lookup  lookupDecoder table hit           target 0 (ACHIEVED, O1 fast-path); assert ≤ 1
 //	B10 BenchmarkRequestBuilder_Chain   10 chained setters                tracking only (no redline)
+//	B11 BenchmarkStreaming_Get          streaming GET (SetDoNotParseResponse) + full body consumption; tracking only (no redline)
 //	    BenchmarkStdlibBaseline_Get     bare net/http control on the same server
 //	    BenchmarkNoHooks_Overhead       D-23 hard assert: resty − stdlib allocs delta ≤ 6 (CI-decidable)
 //	    BenchmarkParallel_Get           b.RunParallel zero-Hook GET       tracking only (no redline)
@@ -823,5 +824,91 @@ func BenchmarkParallel_Get(b *testing.B) {
 			}
 		}
 	})
+	b.StopTimer()
+}
+
+// ---------------------------------------------------------------------------
+// ERC2 batch C (B11): streaming-response benchmark. B1~B10 all measure the
+// buffered path; B11 is the first same-caliber number for the streaming
+// engine branch (SetDoNotParseResponse) — the P0 streaming-timeout fix
+// region whose cancel-ownership transfer (heldCancelBody, retry.go
+// releaseAttemptCancel + middleware.go execute tail) had no quantified
+// anti-regression baseline. Tracking only, no redline (user ruling: no new
+// hard-assert gates); baseline values are registered in the B11 comment.
+// ---------------------------------------------------------------------------
+
+// benchStreamGet performs one streaming GET against the bench server: the
+// request opts into SetDoNotParseResponse(true), the raw body is fully
+// consumed (io.Copy to io.Discard) and then closed, mirroring the
+// caller-owned lifecycle contract of RawBody (04-conv F08). Consuming AND
+// closing both matter for the measurement: a body left unconsumed or
+// unclosed would pin the keep-alive connection and blend TCP re-dial cost
+// into every op; Close is also what fires the heldCancelBody-wrapped cancel
+// chain — the exact code under measurement.
+func benchStreamGet(client *Client) error {
+	resp, err := client.R().SetDoNotParseResponse(true).Get("/ping")
+	if err != nil {
+		return err
+	}
+	body := resp.RawBody()
+	if body == nil {
+		return errors.New("streaming response carried no raw body")
+	}
+	_, err = io.Copy(io.Discard, body)
+	if cerr := body.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// BenchmarkStreaming_Get is B11 (tracking only, no redline): the same bare
+// zero-Hook GET as B1 — same out-of-process server, same /ping route, same
+// 25-byte application/json body — with SetDoNotParseResponse(true) so the
+// engine takes the streaming branch: no body buffering
+// (bufferResponseBodyTruncated skipped), per-attempt cancel transferred onto
+// resp.heldCancel (retry.go releaseAttemptCancel), total cancel appended at
+// execute's tail (middleware.go) and the RawBody handed to the caller
+// wrapped in heldCancelBody. The consumption contract inside benchStreamGet
+// (io.Copy + Close) keeps the connection pooled exactly like B1, so the
+// B11 − B1 delta isolates the engine's streaming branch, not connection
+// churn.
+//
+// Registered baseline (Windows loopback, go1.26.x, -benchmem, count=3,
+// 2026-12-03, same round as the B1~B10 comparison run):
+//
+//	B11 allocs/op: 53  (three consecutive count runs: 53/53/53)
+//
+// Delta bookkeeping vs B1 (same round, B1 = 51 allocs/op):
+//
+//	B1  buffered : 51 allocs/op
+//	B11 streaming: 53 allocs/op  →  streaming increment = +2
+//
+// Semantics of the increment: the streaming branch adds three allocs — two
+// heldCancel slice appends (cap 0→1 and 1→2, retry.go L317 + middleware.go
+// L623) plus the heldCancelBody wrapper struct (middleware.go L625) — while
+// skipping the buffered branch's body-buffer allocation
+// (bufferResponseBodyTruncated on the 25-byte body), netting +2. Any
+// future drift beyond ±1 allocs/op on this delta is the regression signal
+// this baseline exists to catch.
+func BenchmarkStreaming_Get(b *testing.B) {
+	srvURL := benchStartServerProcess(b)
+
+	client := New().SetBaseURL(srvURL)
+	// P2-11: the client pools connections on its OWN transport clone; closing
+	// it releases that pool BEFORE the server child is killed (LIFO), keeping
+	// the package-wide goleak guard green under -bench.
+	b.Cleanup(func() { releaseDefaultIdleConns(client) })
+
+	benchWarmupGet(b, func() error {
+		return benchStreamGet(client)
+	})
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := benchStreamGet(client); err != nil {
+			b.Fatalf("iteration %d: %v", i, err)
+		}
+	}
 	b.StopTimer()
 }

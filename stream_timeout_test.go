@@ -364,3 +364,56 @@ func TestStream_NoTimeout_BodyReadableUnwrapped(t *testing.T) {
 	require.NoError(t, rerr)
 	assert.Equal(t, stcFullPayload, string(data))
 }
+
+// TestStream_Retry_BackoffCancel_ReturnsHonestClosedBody is the P2-1 pin:
+// streaming + retry, the total context canceled DURING the backoff wait.
+// The loop already drained and closed the discarded attempt body (step
+// 13a — the loop is the only closer of a discarded response, hook spec
+// §5.4.4), so the dead-ctx return MUST hand that CLOSED body back
+// unwrapped: heldCancelBody exists to keep a LIVE streaming body readable
+// (the P0 fix), and wrapping a dead one would masquerade as a
+// caller-owned live body — a state fork against the other streaming error
+// paths (HK-002 short-circuit / retry exhaustion), whose bodies stay open
+// and readable. The engine returns the ctx error, and the body keeps its
+// loop-closed state (a read reports the closed-body error).
+func TestStream_Retry_BackoffCancel_ReturnsHonestClosedBody(t *testing.T) {
+	st := &stcRetryState{}
+	srv := newTestServer(t, st.handler)
+
+	c := newTestClient(t, srv)
+	// A long backoff makes the wait the deterministic landing zone: the
+	// cancellation goroutine fires well inside it.
+	c.SetBackoffFunc(FixedBackoff(2 * time.Second)).
+		SetRetryCount(1).
+		AddRetryCondition(stcRetryOn5xx)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		// Land the cancellation inside the backoff wait: wait for the 500
+		// attempt to be served — step 13a's synchronous drain of its 7-byte
+		// body completes within the same window — then cancel long before
+		// the 2s backoff elapses.
+		deadline := time.Now().Add(5 * time.Second)
+		for st.attempts() < 1 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	resp, err := c.R().SetDoNotParseResponse(true).SetContext(ctx).Get("/stream")
+	require.Error(t, err, "the mid-backoff cancellation MUST surface as an error")
+	assert.ErrorIs(t, err, context.Canceled,
+		"P2-1: the raw ctx error is returned (T-35/T-68: HK-005 MUST NOT fire, the raw error travels)")
+
+	raw := resp.RawResponse()
+	require.NotNil(t, raw, "the discarded attempt's response envelope travels back to the caller")
+	_, isHeld := raw.Body.(*heldCancelBody)
+	assert.False(t, isHeld,
+		"P2-1: a retry-loop-closed body MUST NOT be wrapped as a caller-owned live body on the cancel path")
+	// The honest state: the loop's drainAndClose closed this body, so a
+	// read reports the stdlib closed-body error instead of streaming data.
+	_, rerr := io.ReadAll(raw.Body)
+	assert.Error(t, rerr, "the body keeps its loop-closed state (honest, not live)")
+}

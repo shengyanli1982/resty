@@ -48,6 +48,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -408,4 +409,116 @@ func TestMetrics_RecordRetry_HostLabelSingleSource(t *testing.T) {
 	assert.Equal(t, rec.reqHost, rec.retryHosts[0],
 		"the retry host label shares the execute-entry source (metricsHostFor)")
 	assert.NotEmpty(t, rec.reqHost)
+}
+
+// metPanicRecorder is the P2-2 fixture: every method COUNTS its invocation
+// and then panics, so the pinned assertions can prove both halves of the
+// containment contract at once — the request converges normally (no panic
+// pierces execute) and the active-requests gauge pair stays balanced (the
+// +1 and the deferred -1 both ran, each through the recover guard). Atomic
+// counters keep it concurrency-safe (15-eco §3.1), matching metRecorder.
+type metPanicRecorder struct {
+	requestCalls atomic.Int32
+	retryCalls   atomic.Int32
+	activePlus   atomic.Int32
+	activeMinus  atomic.Int32
+	activeSum    atomic.Int64
+}
+
+// RecordRequest counts the call, then panics.
+func (r *metPanicRecorder) RecordRequest(method, host string, statusCode int, duration time.Duration, err error) {
+	r.requestCalls.Add(1)
+	panic("met-panic: RecordRequest")
+}
+
+// RecordRetry counts the call, then panics.
+func (r *metPanicRecorder) RecordRetry(method, host string, attempt int) {
+	r.retryCalls.Add(1)
+	panic("met-panic: RecordRetry")
+}
+
+// RecordActiveRequests applies the delta to the gauge, classifies it, then
+// panics — the counting happens BEFORE the panic, so the inc/dec pairing is
+// observable even though every call "fails".
+func (r *metPanicRecorder) RecordActiveRequests(method, host string, delta int) {
+	r.activeSum.Add(int64(delta))
+	if delta > 0 {
+		r.activePlus.Add(1)
+	} else if delta < 0 {
+		r.activeMinus.Add(1)
+	}
+	panic("met-panic: RecordActiveRequests")
+}
+
+// TestMetrics_PanicRecorder_ContainedAndGaugeBalanced is the P2-2 pin: a
+// MetricsRecorder whose every method panics (MetricsRecorder is the
+// library's one exported user-code surface without a recover guard before
+// this fix — hooks, codecs and retry conditions were all already guarded,
+// hook spec §4.3.5). The engine MUST converge the panic at each call site:
+// the request returns normally, and the +1/-1 gauge pair fires exactly once
+// each — the deferred -1 runs through the guard as well, surviving even
+// the RecordRequest panic that unwinds through it (the double-panic the
+// unguarded form would produce). The retry subtest additionally pins the
+// retry loop's RecordRetry site.
+//
+// Both subtests wire a covLogSink with every V-level enabled (the shared
+// coverage-wave sink) so the recover path's V(1) line (logMetricsRecorderPanic)
+// actually fires: the sink's Error count then pins that EVERY contained
+// panic emitted its recover line, not just the first.
+func TestMetrics_PanicRecorder_ContainedAndGaugeBalanced(t *testing.T) {
+	t.Run("plain success path: entry gauge, final RecordRequest, deferred gauge", func(t *testing.T) {
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		rec := &metPanicRecorder{}
+		c := newTestClient(t, srv).SetMetricsRecorder(rec)
+		sink := &covLogSink{enabledFn: func(int) bool { return true }}
+		c.SetLogger(logr.New(sink))
+
+		var resp *Response
+		var err error
+		require.NotPanics(t, func() { resp, err = c.R().Get("/") },
+			"P2-2: a panicking recorder MUST be recovered at the call site, never pierce execute (§4.3.5)")
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		assert.Equal(t, int32(1), rec.requestCalls.Load(),
+			"the final-exit RecordRequest site is still reached (and its panic contained)")
+		assert.Equal(t, int32(0), rec.retryCalls.Load(), "no retries on this path")
+		assert.Equal(t, int32(1), rec.activePlus.Load(), "the +1 gauge leg fired once")
+		assert.Equal(t, int32(1), rec.activeMinus.Load(),
+			"the deferred -1 gauge leg fired once — through the guard, surviving the RecordRequest panic unwinding through it")
+		assert.Equal(t, int64(0), rec.activeSum.Load(),
+			"the active gauge returns to zero even under a panicking recorder (T-173 pairing)")
+		assert.Equal(t, 3, sink.errorCount(),
+			"each of the three contained panics (+1 gauge, RecordRequest, deferred -1) MUST emit its V(1) recover line (logMetricsRecorderPanic)")
+	})
+
+	t.Run("retry path: the loop's RecordRetry site", func(t *testing.T) {
+		srv := newFaultServer(t, metFault500) // 500, then 200
+		rec := &metPanicRecorder{}
+		c := newTestClient(t, srv.Server).SetMetricsRecorder(rec)
+		sink := &covLogSink{enabledFn: func(int) bool { return true }}
+		c.SetLogger(logr.New(sink))
+		c.SetBackoffFunc(FixedBackoff(time.Millisecond)).
+			SetRetryCount(1).
+			AddRetryCondition(metRetryOn5xx)
+
+		var resp *Response
+		var err error
+		require.NotPanics(t, func() { resp, err = c.R().Get("/retry-panic") },
+			"P2-2: a panicking recorder MUST be recovered inside the retry loop as well")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode())
+
+		assert.Equal(t, int32(1), rec.retryCalls.Load(),
+			"one scheduled retry → one (contained) RecordRetry call (T-174 anchor)")
+		assert.Equal(t, int32(1), rec.requestCalls.Load())
+		assert.Equal(t, int32(1), rec.activePlus.Load())
+		assert.Equal(t, int32(1), rec.activeMinus.Load())
+		assert.Equal(t, int64(0), rec.activeSum.Load(), "gauge pairing holds across the retrying request")
+		assert.Equal(t, 4, sink.errorCount(),
+			"each of the four contained panics (+1 gauge, RecordRetry, RecordRequest, deferred -1) MUST emit its V(1) recover line (logMetricsRecorderPanic)")
+	})
 }

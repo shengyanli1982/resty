@@ -148,11 +148,21 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	// to the per-attempt cleanup defer: retries would decrement per attempt
 	// and the streaming mode registers no defer at all. nil recorder: the
 	// whole block is skipped by the single check above (T-171).
+	//
+	// P2-2: both gauge legs run through the recover guard
+	// (safeRecordActiveDelta, metrics.go) — a third-party recorder is user
+	// code and the library-wide panic-convergence contract must hold here
+	// as well. Ordering argument (metrics.go GoDoc has the full form): the
+	// +1 call precedes the -1 defer's registration, so a +1 panic leaves
+	// no dangling decrement; once the -1 defer IS registered, any later
+	// RecordRequest panic unwinds through it, which is exactly why the
+	// decrement itself is guarded too (an unguarded -1 would double-panic
+	// during the unwind and lose both panics).
 	var metricsHost string
 	if c.metricsRecorder != nil {
 		metricsHost = metricsHostFor(r)
-		c.metricsRecorder.RecordActiveRequests(method, metricsHost, 1)
-		defer c.metricsRecorder.RecordActiveRequests(method, metricsHost, -1)
+		safeRecordActiveDelta(c.metricsRecorder, c.logger, method, metricsHost, 1)
+		defer safeRecordActiveDelta(c.metricsRecorder, c.logger, method, metricsHost, -1)
 	}
 
 	// === Context: injected values (11-api §8.1/§8.2, conditional per D-21),
@@ -171,7 +181,11 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	// the response (totalCancelHeld) so the handed-off RawBody stays
 	// readable, and its Close fires the cancel (P0 streaming-timeout fix,
 	// 12-perf §3.1). The flag is written before the return is reached, so
-	// the deferred check sees the settled value.
+	// the deferred check sees the settled value. When the streaming tail
+	// skips the transfer because the total ctx already died (P2-1 guard
+	// below), this defer still fires cancelTotal — an idempotent no-op on
+	// a done context (its timer was stopped by the parent propagation);
+	// the full no-leak argument lives with that guard.
 	totalCancelHeld := false
 	defer func() {
 		if !totalCancelHeld {
@@ -447,29 +461,46 @@ func (r *Request) execute(method, url string) (*Response, error) {
 			return newResponse(r, nil, nil, time.Time{}, err), err
 		}
 
-		// Single cleanup point (12-perf §3.1, contract C-08): registered
-		// immediately after the response is obtained and covering every
-		// subsequent exit path of this attempt. Streaming mode
-		// (SetDoNotParseResponse) transfers close responsibility to the
-		// caller via RawBody and MUST NOT close here (04-conv F08, roadmap
-		// §9.9); on a retry the loop performs the only drain instead.
-		if !r.doNotParseResponse {
-			// (M3-05 note: the active-requests gauge does NOT join this
-			// per-attempt cleanup defer — it decrements exactly once per
-			// logical request on the execute-level defer, so retries and the
-			// defer-less streaming mode can never unpair the +1/-1, T-173.)
+	// === Body buffering ===
+	// Single cleanup point (12-perf §3.1, contract C-08): the cleanup defer
+	// is registered here — after the body is buffered, at the first point
+	// where the remaining-body state is known. No exit path exists between
+	// the RoundTrip error return above (net/http has already closed that
+	// body) and this point, so every subsequent exit of this attempt stays
+	// covered. Streaming mode (SetDoNotParseResponse) transfers close
+	// responsibility to the caller via RawBody and MUST NOT close here
+	// (04-conv F08, roadmap §9.9); on a retry the loop performs the only
+	// drain instead.
+	// (M3-05 note: the active-requests gauge does NOT join this per-attempt
+	// cleanup defer — it decrements exactly once per logical request on the
+	// execute-level defer, so retries and the defer-less streaming mode can
+	// never unpair the +1/-1, T-173.)
+	var body []byte
+	var truncated bool
+	if !r.doNotParseResponse {
+		body, truncated, err = bufferResponseBodyTruncated(rawResp, c.responseBodyLimit)
+		if err != nil {
+			// Read failure: drain synchronously BEFORE the return value is
+			// built, so cleanup still precedes notification (12-perf §3.1)
+			// and the connection stays reusable.
+			drainAndClose(rawResp.Body)
+			return newResponse(r, rawResp, nil, receivedAt, err), err
+		}
+		if truncated {
+			// The truncation probe read limit+1 bytes, so the source body
+			// still carries a remainder — drain conservatively.
 			defer drainAndClose(rawResp.Body)
+		} else {
+			// Success without truncation: ReadFrom returned on EOF, so the
+			// source is fully exhausted (CL>0 read to EOF, chunked EOF, or
+			// CL==0 NoBody). A bare Close skips the io.CopyN LimitReader
+			// allocation a zero-byte drain would make — one heap allocation
+			// less per request (the closure form does not escape). Connection
+			// reuse is unaffected: the body ended on EOF, exactly the state
+			// net/http pools connections in.
+			defer func() { _ = rawResp.Body.Close() }()
 		}
-
-		// === Body buffering ===
-		var body []byte
-		var truncated bool
-		if !r.doNotParseResponse {
-			body, truncated, err = bufferResponseBodyTruncated(rawResp, c.responseBodyLimit)
-			if err != nil {
-				return newResponse(r, rawResp, nil, receivedAt, err), err
-			}
-		}
+	}
 
 		// The Response is constructed before HK-002 so the hooks observe the
 		// buffered body (hook spec §5.1.2 step 11); its err slot is still
@@ -562,7 +593,33 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	// and close it there too (RawBody GoDoc). The wrapper allocates on this
 	// streaming path only — the buffered hot path stays untouched (12-perf
 	// §6.2).
-	if r.doNotParseResponse && resp.rawResponse != nil {
+	//
+	// P2-1 (dead-ctx guard): the transfer and wrap apply ONLY while the
+	// total context is still live. When ctx already died — the total
+	// timeout expired or the parent was canceled, e.g. during a backoff
+	// wait — retry.go returns (resp, ctxErr) AFTER the loop's step-13a
+	// drainAndClose already drained and closed the discarded attempt body
+	// (the loop is the only closer of a discarded response, hook spec
+	// §5.4.4). Wrapping that CLOSED body in heldCancelBody would hand the
+	// caller a wrapper masquerading as a caller-owned LIVE body (the RawBody
+	// ownership contract) — a state fork against every other streaming
+	// error path (HK-002 short-circuit, retry exhaustion), whose bodies
+	// stay open and readable. The dead-ctx return keeps the body exactly
+	// as the loop left it: closed, honestly unusable, with err carrying
+	// the ctx error the caller must check anyway (RawBody GoDoc documents
+	// this cancellation caveat).
+	//
+	// Resource safety of skipping the transfer: totalCancelHeld stays
+	// false, so the deferred cancelTotal below fires — an idempotent no-op
+	// on an already-done context (context.CancelFunc is safe to call after
+	// Done), and a WithTimeout layer's timer was already stopped by the
+	// propagation that made ctx.Err() non-nil (a done parent synchronously
+	// cancels its children). The attempt-layer cancels are settled by the
+	// loop before the wait: fired directly (step 13a) or — on the earlier
+	// ctx-dead return of retry.go — transferred onto resp.heldCancel,
+	// where staying unfired is equally safe (the child ctx was canceled by
+	// parent propagation, timers stopped). No leak either way.
+	if r.doNotParseResponse && resp.rawResponse != nil && ctx.Err() == nil {
 		resp.heldCancel = append(resp.heldCancel, cancelTotal)
 		totalCancelHeld = true
 		resp.rawResponse.Body = &heldCancelBody{
@@ -653,9 +710,12 @@ func (r *Request) execute(method, url string) (*Response, error) {
 	// wait (metrics.go GoDoc: "the final result of one complete request,
 	// including all of its retries"). statusCode reads 0 when no response
 	// was ever received (nil-safe getter, A2). nil recorder: one check, no
-	// call (T-171/T-172/T-175 anchor).
+	// call (T-171/T-172/T-175 anchor). P2-2: the call runs behind the
+	// engine recover guard — the -1 gauge defer registered at the entry is
+	// already armed here, so an unguarded recorder panic would unwind
+	// through that decrement as well (double-panic risk, see metrics.go).
 	if c.metricsRecorder != nil {
-		c.metricsRecorder.RecordRequest(method, metricsHost, resp.StatusCode(), time.Since(startedAt), err)
+		safeRecordRequest(c.metricsRecorder, c.logger, method, metricsHost, resp.StatusCode(), time.Since(startedAt), err)
 	}
 
 	// M3-05: the V(1) request-summary line of 13-obs §2.2 ("request

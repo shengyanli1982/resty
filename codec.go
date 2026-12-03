@@ -46,7 +46,10 @@ type Decoder interface {
 // it sees the whole buffer at once, an implementation is free to be STRICTER
 // than the streaming Decode — the built-in jsonDecoder (json.Unmarshal) rejects
 // trailing content after the single JSON value, whereas json.Decoder.Decode
-// would silently ignore it (see codec_json.go).
+// would silently ignore it (see codec_json.go). The engine enforces NO
+// equivalence between the two paths: a third-party Decoder implementing both
+// Decode and DecodeBytes owns their semantic relationship — the built-in
+// divergence is a deliberate ruling (codec_json.go), not a contract violation.
 type bytesDecoder interface {
 	DecodeBytes(body []byte, v any) error
 }

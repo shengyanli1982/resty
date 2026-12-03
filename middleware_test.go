@@ -856,6 +856,174 @@ func TestMiddleware_BodyClosedOnDecodeFailure(t *testing.T) {
 	require.Equal(t, int32(1), trc.closeCount.Load(), "single-point close: Close MUST run exactly once")
 }
 
+// midDrainProbeBody wraps a source reader and records the Read/Close
+// lifecycle so the conditional-cleanup contract (signal-driven defer) can be
+// pinned: on the non-truncated success path the exhausted body MUST NOT be
+// read again after EOF (no redundant drain), while the truncated path MUST
+// keep draining the remainder before closing exactly once.
+type midDrainProbeBody struct {
+	r io.Reader
+
+	mu        sync.Mutex
+	afterEOF  int   // Read calls made once the source already hit EOF
+	closes    int   // Close calls
+	bytesRead int64 // total bytes pulled through the source
+	atEOF     bool
+}
+
+// Read counts post-EOF calls, then delegates to the wrapped reader. The Read
+// that itself reports EOF is not counted — ReadFrom's EOF probe is expected;
+// only calls after it pin a redundant drain.
+func (b *midDrainProbeBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if b.atEOF {
+		b.afterEOF++
+	}
+	b.mu.Unlock()
+	n, err := b.r.Read(p)
+	b.mu.Lock()
+	b.bytesRead += int64(n)
+	if err == io.EOF {
+		b.atEOF = true
+	}
+	b.mu.Unlock()
+	return n, err
+}
+
+// Close records the call and always returns nil.
+func (b *midDrainProbeBody) Close() error {
+	b.mu.Lock()
+	b.closes++
+	b.mu.Unlock()
+	return nil
+}
+
+// stats snapshots the recorded lifecycle under the mutex (race-safe).
+func (b *midDrainProbeBody) stats() (afterEOF, closes int, bytesRead int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.afterEOF, b.closes, b.bytesRead
+}
+
+// midDrainFailBody yields firstRead once, then fails every subsequent Read
+// with failErr — the failure-path fixture: ReadFrom surfaces the error, and
+// the engine's synchronous drain MUST still attempt reads (recorded as
+// afterFail) before closing exactly once.
+type midDrainFailBody struct {
+	firstRead []byte
+	failErr   error
+
+	mu        sync.Mutex
+	sent      bool
+	afterFail int
+	closes    int
+}
+
+// Read returns the fixture bytes once, then the fixture error forever.
+func (b *midDrainFailBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.sent {
+		b.sent = true
+		n := copy(p, b.firstRead)
+		return n, nil
+	}
+	b.afterFail++
+	return 0, b.failErr
+}
+
+// Close records the call and always returns nil.
+func (b *midDrainFailBody) Close() error {
+	b.mu.Lock()
+	b.closes++
+	b.mu.Unlock()
+	return nil
+}
+
+// TestMiddleware_SuccessNoDrainAfterEOF pins the drain-skip half of the
+// conditional cleanup: a fully buffered (ReadFrom hit EOF, not truncated)
+// body is closed without a drain — io.CopyN's EOF probe read would surface
+// as a Read call after EOF, so afterEOF == 0 is the regression pin. The 1
+// alloc/Request the drain's LimitReader cost is gone on this path.
+func TestMiddleware_SuccessNoDrainAfterEOF(t *testing.T) {
+	body := []byte(`{"ok":true}`)
+	probe := &midDrainProbeBody{r: bytes.NewReader(body)}
+
+	c := New()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return midStubResponse(req, http.StatusOK, "application/json", probe, int64(len(body))), nil
+	})
+
+	resp, err := c.R().Get("/ok")
+	require.NoError(t, err)
+	require.True(t, resp.IsSuccess())
+
+	afterEOF, closes, bytesRead := probe.stats()
+	require.Equal(t, int64(len(body)), bytesRead, "the body MUST be fully buffered")
+	require.Equal(t, 0, afterEOF, "an exhausted body MUST NOT be drained on the success path (redundant drain would read after EOF)")
+	require.Equal(t, 1, closes, "single-point close: Close MUST run exactly once")
+}
+
+// TestMiddleware_TruncatedBodyDrainedAndClosed pins the conservative half:
+// when the truncation probe stops at limit+1 bytes, the remainder MUST still
+// be drained (connection reuse, 12-perf §3.2) and the body closed exactly
+// once — the drain-skip optimization MUST NOT leak beyond the EOF-proven
+// success path.
+func TestMiddleware_TruncatedBodyDrainedAndClosed(t *testing.T) {
+	const limit = 10
+	full := bytes.Repeat([]byte("x"), 36) // 36 bytes > limit
+	probe := &midDrainProbeBody{r: bytes.NewReader(full)}
+
+	c := New()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
+	c.SetResponseBodyLimit(limit)
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return midStubResponse(req, http.StatusOK, "text/plain", probe, int64(len(full))), nil
+	})
+
+	resp, err := c.R().Get("/")
+	require.NoError(t, err, "truncation is NOT an error (§5.3: truncate and report)")
+	require.True(t, resp.Truncated(), "precondition: the fixture really truncates")
+
+	afterEOF, closes, bytesRead := probe.stats()
+	require.Equal(t, int64(len(full)), bytesRead,
+		"the drain MUST consume the remainder past the limit+1 probe (connection reuse)")
+	require.Equal(t, 0, afterEOF, "the full read ends on EOF, so no read happens past it")
+	require.Equal(t, 1, closes, "single-point close: Close MUST run exactly once")
+}
+
+// TestMiddleware_FailurePathDrainsBeforeReturn pins the synchronous drain on
+// the buffering-failure path: when ReadFrom surfaces a read error, the engine
+// drains and closes BEFORE the return value travels to the caller
+// (cleanup-precedes-notification, 12-perf §3.1) — the drain's retry read
+// (afterFail) proves drainAndClose really ran, not just Close.
+func TestMiddleware_FailurePathDrainsBeforeReturn(t *testing.T) {
+	probe := &midDrainFailBody{
+		firstRead: []byte("parti"),
+		failErr:   errors.New("wire reset mid-body"),
+	}
+
+	c := New()
+	c.baseTransport = nil // P2-11: drop the private New() clone so buildTransport honors the injected stub
+	c.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		// ContentLength -1 (chunked-style unknown) so the buffer step reads
+		// instead of taking the CL==0 fast path.
+		return midStubResponse(req, http.StatusOK, "application/json", probe, -1), nil
+	})
+
+	resp, err := c.R().Get("/broken")
+	require.Error(t, err, "a mid-body read failure MUST surface as an error")
+	require.NotNil(t, resp)
+
+	probe.mu.Lock()
+	afterFail, closes := probe.afterFail, probe.closes
+	probe.mu.Unlock()
+	require.GreaterOrEqual(t, afterFail, 1,
+		"the synchronous drain MUST attempt to read the failed body before returning")
+	require.Equal(t, 1, closes, "single-point close: Close MUST run exactly once")
+}
+
 // TestMiddleware_SetErrorOnNon2xx_EnginePath covers the engine-level contract
 // that complements the Client-level T-98/T-99 (delivered in M1-11): with
 // errorOnNon2xx enabled a non-2xx response returns a non-nil error while the

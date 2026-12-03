@@ -287,9 +287,12 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 		// check, no call (T-171). The host label is the once-resolved
 		// retryHost (P2-10 — the former per-retry metricsHostFor
 		// recomputation is gone), resolved above under the combined observer
-		// gate which covers the recorder.
+		// gate which covers the recorder. P2-2: the call runs behind the
+		// engine recover guard (safeRecordRetry, metrics.go) — a panicking
+		// third-party recorder must not pierce the retry loop into the
+		// caller's goroutine.
 		if c.metricsRecorder != nil {
-			c.metricsRecorder.RecordRetry(r.method, retryHost, attempt)
+			safeRecordRetry(c.metricsRecorder, c.logger, r.method, retryHost, attempt)
 		}
 		c.notifyRetry(ctx, r, resp, err, attempt)
 	}

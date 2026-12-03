@@ -1,20 +1,25 @@
 package resty
 
+import (
+	"strings"
+)
+
 // SetEncoder registers enc as the Encoder for contentType (CFG-004 /
 // HK-008), replacing any encoder previously registered under the same key
 // (last registration wins — e.g. overriding the built-in JSON encoder,
 // T-121).
 //
-// contentType MUST be the canonical lowercase MIME primary type without
-// parameters, such as "application/json" (11-api §2.4). The engine routes by
-// strictly parsing the wire Content-Type with mime.ParseMediaType,
-// lowercasing the result and matching it exactly against the registry keys
-// (routing rules C1/C2 via lookupEncoder), so a non-canonical registration
-// key can never be hit on that normalized route. O1 caveat: lookupEncoder
-// first probes the raw wire value for an exact match, so a non-canonical key
-// registered against this contract MAY still hit when the wire value equals
-// it byte-for-byte — undefined behavior that MUST NOT be relied upon (only
-// canonical keys are guaranteed to hit).
+// contentType is normalized with strings.ToLower before entering the
+// registry (F-C), so a non-canonical casing such as "APPLICATION/JSON" is
+// auto-corrected onto the "application/json" entry instead of creating a
+// duplicate key that only the raw exact-match probe could accidentally hit;
+// the canonical lowercase MIME primary type without parameters, such as
+// "application/json" (11-api §2.4), remains the recommended form. The
+// engine routes by probing the raw wire Content-Type for an exact match (O1
+// fast path) and, failing that, strictly parsing it with
+// mime.ParseMediaType, lowercasing the result and matching it exactly
+// against the registry keys (routing rules C1/C2 via lookupEncoder) — both
+// entrances reliably hit a registration made under any case variant.
 //
 // Registration belongs to the construction phase and the registry is
 // read-only at runtime (A5): registration MUST complete before the first
@@ -45,6 +50,10 @@ func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
 		c.logNilHook(HookIDRequestEncoder)
 		return c
 	}
+	// F-C: normalize the registration key so casing variants collapse onto
+	// the canonical entry instead of creating a duplicate only the O1 raw
+	// probe could accidentally hit.
+	contentType = strings.ToLower(contentType)
 	if _, overridden := c.encoders[contentType]; overridden {
 		c.logCodecOverride("resty: encoder registration overridden", contentType, HookIDRequestEncoder)
 	}
@@ -56,12 +65,14 @@ func (c *Client) SetEncoder(contentType string, enc Encoder) *Client {
 // HK-009), replacing any decoder previously registered under the same key
 // (last registration wins).
 //
-// contentType MUST be the canonical lowercase MIME primary type without
-// parameters (11-api §2.4); response Content-Type values are normalized the
-// same way before the exact-match lookup (routing rules C1/C2 via
-// lookupDecoder), so "application/json; charset=utf-8" and
-// "Application/JSON" responses both hit the "application/json" registration
-// (T-122/T-123).
+// contentType is normalized with strings.ToLower before entering the
+// registry (F-C), so a non-canonical casing such as "Application/JSON" is
+// auto-corrected onto the "application/json" entry; the canonical lowercase
+// MIME primary type without parameters (11-api §2.4) remains the recommended
+// form. Response Content-Type values are normalized the same way before the
+// exact-match lookup (routing rules C1/C2 via lookupDecoder), so
+// "application/json; charset=utf-8" and "Application/JSON" responses both
+// hit the "application/json" registration (T-122/T-123).
 //
 // Registration belongs to the construction phase and the registry is
 // read-only at runtime (A5): registration MUST complete before the first
@@ -87,6 +98,8 @@ func (c *Client) SetDecoder(contentType string, dec Decoder) *Client {
 		c.logNilHook(HookIDResponseDecoder)
 		return c
 	}
+	// F-C: normalize the registration key — see the SetEncoder guard.
+	contentType = strings.ToLower(contentType)
 	if _, overridden := c.decoders[contentType]; overridden {
 		c.logCodecOverride("resty: decoder registration overridden", contentType, HookIDResponseDecoder)
 	}

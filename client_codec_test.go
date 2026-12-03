@@ -258,3 +258,94 @@ func TestCodec_SetDecoder_NilIgnored(t *testing.T) {
 	assert.False(t, ce.Panicked, "a nil codec never reaches the response phase (P2-3)")
 	assert.ErrorIs(t, cerr, ErrDecoderNotFound)
 }
+
+// ---------------------------------------------------------------------------
+// F-C coverage: registration-key normalization. SetEncoder/SetDecoder
+// lowercase the key before entering the registry (user-adjudicated fix for
+// the O1 fast-path dual-lookup UB: a non-canonical key previously created a
+// second table entry that only the raw exact-match probe could hit — an
+// accidental byte-for-byte collision, never a routable registration).
+// ---------------------------------------------------------------------------
+
+// fccMarkerEncoder is a comparable Encoder used only for identity assertions
+// in the F-C tests; Encode MUST never run there.
+type fccMarkerEncoder struct{ tag int }
+
+// Encode implements Encoder; it exists only to satisfy the interface.
+func (fccMarkerEncoder) Encode(io.Writer, any) error {
+	return io.ErrClosedPipe
+}
+
+// fccMarkerDecoder is the Decoder counterpart of fccMarkerEncoder.
+type fccMarkerDecoder struct{ tag int }
+
+// Decode implements Decoder; it exists only to satisfy the interface.
+func (fccMarkerDecoder) Decode(io.Reader, any) error {
+	return io.ErrClosedPipe
+}
+
+// TestCodec_SetEncoderDecoder_NormalizedRegistrationKey pins F-C: a
+// non-canonical registration key ("APPLICATION/XML") is lowercased at the
+// setter, so the registry holds exactly one canonical entry and both lookup
+// entrances hit it reliably — the raw exact-match probe when the wire value
+// is already the canonical form (allocation-free fast path), and the
+// normalized mime.ParseMediaType route when it is not ("Application/XML").
+func TestCodec_SetEncoderDecoder_NormalizedRegistrationKey(t *testing.T) {
+	c := New()
+	c.SetEncoder("APPLICATION/XML", fccMarkerEncoder{tag: 1})
+	c.SetDecoder("APPLICATION/XML", fccMarkerDecoder{tag: 1})
+
+	require.Contains(t, c.encoders, "application/xml",
+		"F-C: the registration key MUST be stored lowercased")
+	require.NotContains(t, c.encoders, "APPLICATION/XML",
+		"F-C: no non-canonical table entry may remain")
+	require.Contains(t, c.decoders, "application/xml")
+	require.NotContains(t, c.decoders, "APPLICATION/XML")
+
+	// Encode direction — wire value in canonical form: raw-probe direct hit.
+	enc, ce := lookupEncoder(c.encoders, "application/xml")
+	require.Nil(t, ce, "the canonical wire form must hit (raw probe)")
+	require.Equal(t, fccMarkerEncoder{tag: 1}, enc)
+
+	// Encode direction — wire value in the registered original casing:
+	// raw probe misses, the normalized codecKey route must hit.
+	enc, ce = lookupEncoder(c.encoders, "Application/XML")
+	require.Nil(t, ce, "the mixed-case wire form must hit (normalized route)")
+	require.Equal(t, fccMarkerEncoder{tag: 1}, enc)
+
+	// Decode direction — both entrances, same expectations.
+	dec, ce := lookupDecoder(c.decoders, "application/xml")
+	require.Nil(t, ce, "the canonical wire form must hit (raw probe)")
+	require.Equal(t, fccMarkerDecoder{tag: 1}, dec)
+
+	dec, ce = lookupDecoder(c.decoders, "Application/XML")
+	require.Nil(t, ce, "the mixed-case wire form must hit (normalized route)")
+	require.Equal(t, fccMarkerDecoder{tag: 1}, dec)
+
+	// The raw-probe entrance must stay allocation-free now that every key is
+	// lowercase (O1 fast path, same redline as TestCodec_ExactMatchFastPath).
+	if avg := testing.AllocsPerRun(1000, func() {
+		_, _ = lookupEncoder(c.encoders, "application/xml")
+	}); avg != 0 {
+		t.Errorf("lookupEncoder normalized-key fast path allocated %.2f allocs/op, want 0 (O1)", avg)
+	}
+}
+
+// TestCodec_SetEncoderDecoder_NormalizedOverrideKey pins the override
+// interaction under normalization: the override probe and the table write
+// use the same lowercased key, so casing variants collapse onto one entry —
+// a later registration under any case variant replaces the earlier one
+// (last wins, single table entry, no unreachable duplicate).
+func TestCodec_SetEncoderDecoder_NormalizedOverrideKey(t *testing.T) {
+	c := New()
+	c.SetEncoder("APPLICATION/XML", fccMarkerEncoder{tag: 1})
+	c.SetEncoder("application/xml", fccMarkerEncoder{tag: 2})
+	c.SetDecoder("APPLICATION/XML", fccMarkerDecoder{tag: 1})
+	c.SetDecoder("application/xml", fccMarkerDecoder{tag: 2})
+
+	require.Equal(t, fccMarkerEncoder{tag: 2}, c.encoders["application/xml"],
+		"case variants MUST collapse onto one entry — last registration wins")
+	require.Equal(t, fccMarkerDecoder{tag: 2}, c.decoders["application/xml"])
+	require.NotContains(t, c.encoders, "APPLICATION/XML")
+	require.NotContains(t, c.decoders, "APPLICATION/XML")
+}
