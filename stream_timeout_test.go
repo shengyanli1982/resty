@@ -417,3 +417,32 @@ func TestStream_Retry_BackoffCancel_ReturnsHonestClosedBody(t *testing.T) {
 	_, rerr := io.ReadAll(raw.Body)
 	assert.Error(t, rerr, "the body keeps its loop-closed state (honest, not live)")
 }
+
+// TestStream_HeldCancelSettlement_Allocs is the C1 allocation pin (ERC3 perf
+// report §5): a streaming final response holds at most two cancels — the
+// attempt cancel releaseAttemptCancel transfers and the total cancel
+// execute's tail appends — so the first append pre-sizes the slice for that
+// structural maximum (cap 2) and the tail's second append reslices in place
+// instead of growing (the former cap 0→1→2 growth cost one extra allocation
+// per streaming request, B11 flat evidence: retry.go releaseAttemptCancel +
+// middleware.go execute tail). Semantics are unchanged — plain append
+// amortization — and every retry exit settles the attempt cancel through the
+// single helper at most once per logical request, so the slice never carries
+// more than two entries. The measured settlement mirrors the engine pair
+// exactly: transfer + tail append, then reset (nil) for the next run.
+func TestStream_HeldCancelSettlement_Allocs(t *testing.T) {
+	r := &Request{doNotParseResponse: true}
+	resp := &Response{rawResponse: &http.Response{}}
+	cancelAttempt := context.CancelFunc(func() {})
+	cancelTotal := context.CancelFunc(func() {})
+
+	allocs := testing.AllocsPerRun(100, func() {
+		resp.heldCancel = nil
+		releaseAttemptCancel(r, resp, cancelAttempt)
+		resp.heldCancel = append(resp.heldCancel, cancelTotal)
+	})
+	require.Equal(t, float64(1), allocs,
+		"the settlement MUST allocate exactly once (the pre-sized make); the tail append must reslice, not grow")
+	require.Len(t, resp.heldCancel, 2,
+		"the settlement holds the attempt cancel plus the total cancel")
+}

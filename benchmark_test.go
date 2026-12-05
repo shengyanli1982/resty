@@ -890,6 +890,19 @@ func benchStreamGet(client *Client) error {
 // (bufferResponseBodyTruncated on the 25-byte body), netting +2. Any
 // future drift beyond ±1 allocs/op on this delta is the regression signal
 // this baseline exists to catch.
+//
+// C1 revision (ERC3, 2026-12-05): releaseAttemptCancel now pre-sizes the
+// held-cancel slice for its structural maximum of two entries
+// (make([]context.CancelFunc, 0, 2)), so the execute-tail append reslices
+// in place instead of growing. The pre-sizing make is the one remaining
+// heldCancel allocation (1/req, r3-B11 pprof: releaseAttemptCancel flat
+// 1.00), the second growth append is gone (r3-B11 − B11 diff: execute flat
+// −1.00/req), and the pin lives in TestStream_HeldCancelSettlement_Allocs
+// (stream_timeout_test.go).
+//
+//	B11 allocs/op: 52  (five consecutive count runs: 52/52/52/52/52)
+//	streaming increment = +1  (make + heldCancelBody, minus the skipped
+//	buffer allocation)
 func BenchmarkStreaming_Get(b *testing.B) {
 	srvURL := benchStartServerProcess(b)
 

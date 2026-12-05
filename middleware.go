@@ -235,20 +235,25 @@ func (r *Request) execute(method, url string) (*Response, error) {
 
 		// HK-001 replaced the raw body object (req.SetBody, §3.2.1): the
 		// engine MUST re-encode it before the build (§5.1.2 step 7 "若
-		// Body/ContentType 被替换 → 回到 6 重新编码"), and the re-encoded
-		// bytes re-enter the request body limit (T-100). A body set as raw
+		// Body/ContentType 被替换 → 回到 6 重新编码"). A body set as raw
 		// bytes or as a stream skips this stage, matching the first pass.
 		if r.body != nil {
 			if err := r.encodeBody(ctx); err != nil {
 				closePendingRequestBody(r)
 				return newResponse(r, nil, nil, time.Time{}, err), err
 			}
-			if c.requestBodyLimit > 0 && int64(len(r.bodyBytes)) > c.requestBodyLimit {
-				limitErr := errors.New("resty: request body size " + strconv.Itoa(len(r.bodyBytes)) +
-					" exceeds limit " + strconv.FormatInt(c.requestBodyLimit, 10))
-				closePendingRequestBody(r)
-				return newResponse(r, nil, nil, time.Time{}, limitErr), limitErr
-			}
+		}
+		// The limit re-check (T-100) runs unconditionally after HK-001: a
+		// hook may also replace the body with raw bytes (SetBody([]byte/
+		// string)) or a form payload (SetFormData*), both of which land in
+		// bodyBytes with r.body == nil — the former r.body != nil guard
+		// skipped exactly those. Streaming bodies stay exempt, mirroring the
+		// first-pass check above.
+		if c.requestBodyLimit > 0 && !r.isBodyStream && int64(len(r.bodyBytes)) > c.requestBodyLimit {
+			limitErr := errors.New("resty: request body size " + strconv.Itoa(len(r.bodyBytes)) +
+				" exceeds limit " + strconv.FormatInt(c.requestBodyLimit, 10))
+			closePendingRequestBody(r)
+			return newResponse(r, nil, nil, time.Time{}, limitErr), limitErr
 		}
 
 		// === Build *http.Request (hook spec §5.1.2 step 8: finalization
@@ -278,6 +283,14 @@ func (r *Request) execute(method, url string) (*Response, error) {
 			// NewRequest installs it as Body verbatim and net/http's close on
 			// every completion/abort path unblocks the writer goroutine
 			// (request_multipart.go ownership contract).
+			//
+			// Winning also means displacing: a stream body set alongside the
+			// multipart parts (SetBodyStream + any multipart setter, any
+			// order) is dropped here — release it BEFORE the overwrite (F-4,
+			// SetBodyStream ownership contract: close ownership passed to the
+			// engine when the attempt started). nil bodyStream — the
+			// parts-only case — makes this a no-op.
+			closePendingRequestBody(r)
 			multipartPipe, multipartContentType = r.newMultipartBody()
 			bodyReader = multipartPipe
 			// From build time on the body IS a non-replayable stream: keep
@@ -341,6 +354,17 @@ func (r *Request) execute(method, url string) (*Response, error) {
 		// Headers: request-level values first, client-level defaults fill the
 		// gaps (dst-wins merge, T-97); values are copied, never aliased.
 		mergeHeaders(httpReq.Header, r.header)
+		// C2 (ERC3): the automatic Content-Type a body setter deferred into
+		// the pending field materializes HERE — between the two merges — so
+		// it overrides client-level defaults exactly like a request-level
+		// value would, while an explicit request-level Content-Type (present
+		// on httpReq.Header after the first merge) keeps it suppressed. The
+		// multipart boundary set above wins the same way. The application
+		// runs per attempt and the pending value is never cleared here, so
+		// retried attempts rebuild the byte-identical wire header (T-139).
+		if r.autoContentType != "" && httpReq.Header.Get("Content-Type") == "" {
+			httpReq.Header.Set("Content-Type", r.autoContentType)
+		}
 		mergeHeaders(httpReq.Header, c.headers)
 
 		// Cookies: client-level defaults first, then request-level additions.
@@ -897,24 +921,29 @@ func appendQuery(u string, clientParams, reqParams url.Values) string {
 // therefore never encoded nor sent, and the Codec stage is bypassed like
 // every dedicated route (roadmap §9.16).
 //
-// The effective Content-Type resolves request header → client default →
-// JSON (T-103); lookup normalization is the registry's job (C-02). A
-// registry miss or a codec failure short-circuits as *CodecError with the
-// raw error in Err (C3: never fall back silently; error_codec.go GoDoc).
-// A panicking encoder is recovered by the safeCallEncoder guard frame
-// (hook spec §4.3.5, T-128): HK-006 fires with the raw value first, then
-// the failure surfaces as *CodecError{Panicked:true} and the caller
-// short-circuits — the request is never sent. ctx carries the executing
-// attempt context so HK-006 observes the injected request values.
+// The effective Content-Type resolves request header → pending automatic
+// value (C2: SetJSONBody / SetFormData* defer it into the request-level
+// field; an explicit header value suppresses the pending one at the setter
+// already, so the two never compete here) → client default → JSON (T-103);
+// lookup normalization is the registry's job (C-02). A registry miss or a
+// codec failure short-circuits as *CodecError with the raw error in Err
+// (C3: never fall back silently; error_codec.go GoDoc). A panicking encoder
+// is recovered by the safeCallEncoder guard frame (hook spec §4.3.5, T-128):
+// HK-006 fires with the raw value first, then the failure surfaces as
+// *CodecError{Panicked:true} and the caller short-circuits — the request is
+// never sent. ctx carries the executing attempt context so HK-006 observes
+// the injected request values.
 //
 // When the resolution falls through to the JSON default, the resolved value
 // is written back onto r.header: encoding runs to completion only on the
 // first attempt — later attempts replay r.bodyBytes and skip this stage —
 // so a Content-Type applied per attempt at build time would be lost on
 // retries. Persisting it here keeps every attempt's wire request
-// byte-identical, headers included (T-139). Raw pass-through bodies
-// ([]byte/string/form) never reach this stage and therefore never get an
-// automatic Content-Type (T-104/T-105).
+// byte-identical, headers included (T-139). The pending automatic value
+// needs no write-back: it survives on the request and the build stage
+// re-applies it on every attempt (middleware.go merge region). Raw
+// pass-through bodies ([]byte/string/form) never reach this stage and
+// therefore never get an automatic Content-Type (T-104/T-105).
 func (r *Request) encodeBody(ctx context.Context) error {
 	if r.body == nil {
 		return nil
@@ -929,6 +958,11 @@ func (r *Request) encodeBody(ctx context.Context) error {
 	c := r.client
 
 	contentType := r.header.Get("Content-Type")
+	if contentType == "" {
+		// C2: the deferred automatic value resolves at the request level,
+		// between the explicit header and the client default.
+		contentType = r.autoContentType
+	}
 	if contentType == "" {
 		contentType = c.headers.Get("Content-Type")
 	}

@@ -41,15 +41,23 @@ type Request struct {
 	// field may be true while bodyStream is still nil). The retry loop's
 	// ErrBodyStreamNoRetry short-circuit keys off it (12-perf §7.1).
 	isBodyStream bool
-	// autoContentType records that the current Content-Type header value was
-	// set automatically by a body setter (SetJSONBody / SetFormData*), not
-	// explicitly by the user (P2-6). A body setter MAY overwrite an automatic
-	// value when the body representation switches — form→json chains keep the
-	// declared type consistent with the actual encoding — while an explicit
-	// SetHeader/AddHeader/SetHeaders("Content-Type", ...) clears the flag so
-	// the user value wins from then on. Construction-phase state like every
-	// other Request field (A5).
-	autoContentType bool
+	// autoContentType holds the automatic Content-Type value a body setter
+	// selected (SetJSONBody / SetFormData*) and DEFERS it from the header
+	// map: the value is applied to the wire request's header at build time
+	// — between the request- and client-level merges (middleware.go) — so
+	// the setter path stays free of the make(http.Header) allocation (C2,
+	// ERC3). Provenance (P2-6): a body setter installs a value only while
+	// no explicit Content-Type is on record, and a later body setter
+	// replaces a stale automatic one in place when the representation
+	// switches (form→json keeps the declared type consistent with the
+	// actual encoding); an explicit SetHeader/AddHeader/
+	// SetHeaders("Content-Type", ...) drops the pending value so the user
+	// choice always wins. encodeBody resolves the pending value at the
+	// request level — after the explicit header, before the client
+	// default — and the pending value survives across retry attempts so
+	// every rebuilt wire request stays byte-identical (T-139).
+	// Construction-phase state like every other Request field (A5).
+	autoContentType string
 
 	// Auth is expressed through the Authorization header (SetBasicAuth /
 	// SetBearerAuthToken in request_auth.go); there is no dedicated field
@@ -150,20 +158,28 @@ func (r *Request) AddHeader(key, value string) *Request {
 	if r.header == nil {
 		r.header = make(http.Header, 4)
 	}
+	// C2: a pending automatic Content-Type is materialized before the
+	// explicit append, so the multi-value sequence keeps the exact
+	// ["<automatic>", "<user>"] form the eager (header-map-at-setter)
+	// design produced; the provenance still flips to explicit below.
+	if r.autoContentType != "" && http.CanonicalHeaderKey(key) == "Content-Type" {
+		r.header.Set("Content-Type", r.autoContentType)
+	}
 	r.header.Add(key, value)
 	r.clearAutoContentType(key)
 	return r
 }
 
-// clearAutoContentType drops the autoContentType provenance flag when key is
-// the Content-Type header (compared in canonical form, so "content-type"
-// counts as well): from an explicit user set/add on, the user value wins and
-// the body setters (SetJSONBody / SetFormData*) no longer overwrite it
-// (P2-6). Keys other than Content-Type — and any call while the flag is
-// already clear, the common case — cost nothing beyond the two scalar checks.
+// clearAutoContentType drops the pending automatic Content-Type value when
+// key is the Content-Type header (compared in canonical form, so
+// "content-type" counts as well): from an explicit user set/add on, the
+// user value wins and the body setters (SetJSONBody / SetFormData*) no
+// longer install an automatic one (P2-6). Keys other than Content-Type —
+// and any call while no value is pending, the common case — cost nothing
+// beyond the two scalar checks.
 func (r *Request) clearAutoContentType(key string) {
-	if r.autoContentType && http.CanonicalHeaderKey(key) == "Content-Type" {
-		r.autoContentType = false
+	if r.autoContentType != "" && http.CanonicalHeaderKey(key) == "Content-Type" {
+		r.autoContentType = ""
 	}
 }
 

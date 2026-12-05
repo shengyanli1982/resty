@@ -157,22 +157,33 @@ func TestRequest_SetJSONBody_EncodesAsJSON(t *testing.T) {
 // REPLACED when the body representation switches (form→json / json→form keep
 // the declared type consistent with the actual encoding), while an explicit
 // user Content-Type — set via SetHeader/AddHeader/SetHeaders before OR after
-// the body setter — always wins (autoContentType provenance flag).
+// the body setter — always wins (provenance tracked via the pending
+// autoContentType field).
+//
+// C2 (ERC3) representation note: the automatic value DEFERS into the
+// request-level autoContentType field instead of materializing into the
+// header map at the setter; the build stage applies it to the wire request
+// (middleware.go merge region). The white-box assertions below therefore
+// read the pending field, and the E2E pairs
+// (TestRequestBody_FormThenJSON_EncodesConsistently /
+// TestRequestBody_JSONThenForm_EncodesConsistently) pin the resulting wire
+// headers. AddHeader still materializes a pending value before appending,
+// so the explicit multi-value sequences keep their exact former form.
 func TestRequestBody_ContentTypeProvenance(t *testing.T) {
 	t.Run("form then json switches the automatic type", func(t *testing.T) {
 		r := New().R()
 		r.SetFormData(map[string]string{"a": "1"}).SetJSONBody(map[string]int{"b": 2})
-		assert.Equal(t, "application/json", r.header.Get("Content-Type"),
+		assert.Equal(t, "application/json", r.autoContentType,
 			"the stale automatic form type MUST be replaced by the JSON type (P2-6)")
-		assert.True(t, r.autoContentType, "the replaced value is still automatic")
+		assert.Empty(t, r.header.Get("Content-Type"),
+			"C2: the automatic value stays deferred from the header map until build time")
 	})
 
 	t.Run("json then form switches the automatic type", func(t *testing.T) {
 		r := New().R()
 		r.SetJSONBody(map[string]int{"b": 2}).SetFormDataFromValues(url.Values{"a": []string{"1"}})
-		assert.Equal(t, "application/x-www-form-urlencoded", r.header.Get("Content-Type"),
+		assert.Equal(t, "application/x-www-form-urlencoded", r.autoContentType,
 			"the stale automatic JSON type MUST be replaced by the form type (P2-6)")
-		assert.True(t, r.autoContentType)
 	})
 
 	t.Run("explicit SetHeader before the body setter wins", func(t *testing.T) {
@@ -180,7 +191,7 @@ func TestRequestBody_ContentTypeProvenance(t *testing.T) {
 		r.SetHeader("Content-Type", "text/plain").SetJSONBody(map[string]int{"b": 2})
 		assert.Equal(t, "text/plain", r.header.Get("Content-Type"),
 			"an explicit user Content-Type is NEVER overwritten (11-api §3.2)")
-		assert.False(t, r.autoContentType)
+		assert.Empty(t, r.autoContentType)
 		r.SetFormData(map[string]string{"a": "1"})
 		assert.Equal(t, "text/plain", r.header.Get("Content-Type"),
 			"the explicit value survives later body setters as well")
@@ -190,7 +201,7 @@ func TestRequestBody_ContentTypeProvenance(t *testing.T) {
 		r := New().R()
 		r.SetJSONBody(map[string]int{"b": 2}).SetHeader("Content-Type", "text/csv")
 		assert.Equal(t, "text/csv", r.header.Get("Content-Type"))
-		assert.False(t, r.autoContentType, "the explicit set clears the automatic provenance")
+		assert.Empty(t, r.autoContentType, "the explicit set clears the automatic provenance")
 		r.SetFormData(map[string]string{"a": "1"})
 		assert.Equal(t, "text/csv", r.header.Get("Content-Type"),
 			"the user value now wins over the body-setter default (P2-6)")
@@ -201,14 +212,14 @@ func TestRequestBody_ContentTypeProvenance(t *testing.T) {
 		r.SetJSONBody(map[string]int{"b": 2}).SetHeader("content-type", "text/csv")
 		assert.Equal(t, "text/csv", r.header.Get("Content-Type"),
 			"http.Header canonicalizes — the comparison MUST as well")
-		assert.False(t, r.autoContentType)
+		assert.Empty(t, r.autoContentType)
 	})
 
 	t.Run("AddHeader marks the Content-Type explicit", func(t *testing.T) {
 		r := New().R()
 		r.SetJSONBody(map[string]int{"b": 2}).AddHeader("Content-Type", "text/csv")
 		assert.Equal(t, []string{"application/json", "text/csv"}, r.header.Values("Content-Type"))
-		assert.False(t, r.autoContentType, "AddHeader is an explicit user act (P2-6)")
+		assert.Empty(t, r.autoContentType, "AddHeader is an explicit user act (P2-6)")
 		r.SetFormDataFromValues(url.Values{"a": []string{"1"}})
 		assert.Equal(t, []string{"application/json", "text/csv"}, r.header.Values("Content-Type"),
 			"the body setter MUST NOT touch the explicit multi-value header")
@@ -220,7 +231,7 @@ func TestRequestBody_ContentTypeProvenance(t *testing.T) {
 			SetHeaders(map[string]string{"Content-Type": "text/csv", "X-A": "1"})
 		assert.Equal(t, "text/csv", r.header.Get("Content-Type"))
 		assert.Equal(t, "1", r.header.Get("X-A"))
-		assert.False(t, r.autoContentType)
+		assert.Empty(t, r.autoContentType)
 		r.SetFormData(map[string]string{"a": "1"})
 		assert.Equal(t, "text/csv", r.header.Get("Content-Type"))
 	})
@@ -228,10 +239,10 @@ func TestRequestBody_ContentTypeProvenance(t *testing.T) {
 	t.Run("non-Content-Type headers keep the provenance", func(t *testing.T) {
 		r := New().R()
 		r.SetJSONBody(map[string]int{"b": 2}).SetHeader("X-A", "1")
-		assert.True(t, r.autoContentType,
+		assert.NotEmpty(t, r.autoContentType,
 			"only an explicit Content-Type clears the automatic provenance")
 		r.SetFormData(map[string]string{"a": "1"})
-		assert.Equal(t, "application/x-www-form-urlencoded", r.header.Get("Content-Type"))
+		assert.Equal(t, "application/x-www-form-urlencoded", r.autoContentType)
 	})
 }
 
@@ -278,4 +289,27 @@ func TestRequestBody_JSONThenForm_EncodesConsistently(t *testing.T) {
 	require.Equal(t, []string{"application/x-www-form-urlencoded"}, echo.Headers["Content-Type"])
 	require.Equal(t, "a=1&b=2", echo.Body,
 		"the form body is urlencoded with sorted keys (T-107 semantics)")
+}
+
+// TestRequestBody_SetJSONBody_AllocFree is the C2 allocation pin (ERC3 perf
+// report §5): SetJSONBody MUST NOT allocate for the automatic
+// Content-Type — the value defers into the request-level autoContentType
+// field and the header map is built at merge time (middleware.go build
+// stage) — so a fresh R().SetJSONBody(map) chain allocates nothing at all
+// when the request stays local (the compiler stack-allocates the &Request;
+// the former eager make(http.Header, 4) plus its header.Set value slice
+// cost two heap allocations per JSON-body request, B2/B5 flat evidence,
+// request_body.go). The payload is a map (single-word reference) so the
+// r.body interface conversion stays allocation-free and the pin isolates
+// the setter's own cost.
+func TestRequestBody_SetJSONBody_AllocFree(t *testing.T) {
+	c := New()
+	payload := map[string]int{"b": 2}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		r := c.R()
+		r.SetJSONBody(payload)
+	})
+	require.Equal(t, float64(0), allocs,
+		"R().SetJSONBody MUST stay allocation-free; the automatic Content-Type is deferred, header-map free (C2)")
 }

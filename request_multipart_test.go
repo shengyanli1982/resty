@@ -361,6 +361,65 @@ func TestMultipart_Retry_ShortCircuits(t *testing.T) {
 	assert.Equal(t, 0, g.snapshot().calls, "the server MUST NOT be reached")
 }
 
+// TestMultipart_Retry_ShortCircuits_AfterNonStreamBody is the F-2
+// regression (ERC3 QA report): SetFile(...).SetBody(struct) leaves the
+// multipart parts in place while the non-stream SetBody branch clears the
+// isBodyStream flag — the request is STILL a non-replayable multipart
+// upload, because the multipart representation wins over every other body
+// at build time (request.go body contract). The executeWithRetry
+// pre-check must therefore key off the multipart fact, not the flag alone:
+// with retryCount>0 it MUST short-circuit with ErrBodyStreamNoRetry before
+// anything is sent, instead of letting the first attempt go out (the
+// SetFile GoDoc "before anything is sent" promise).
+func TestMultipart_Retry_ShortCircuits_AfterNonStreamBody(t *testing.T) {
+	path := mpWriteTempFile(t, "mp_retry_f2.txt", []byte("f2 file content"))
+
+	g := &mpCapture{}
+	srv := newTestServer(t, g.handle)
+	c := mpNewClient(t, srv)
+	c.SetRetryCount(2)
+
+	resp, err := c.R().
+		SetFile("upload", path).
+		SetBody(map[string]string{"k": "v"}).
+		Post("/retry-f2")
+	require.ErrorIs(t, err, ErrBodyStreamNoRetry,
+		"multipart parts + a non-stream body setter + retryCount>0 short-circuits (F-2)")
+	require.NotNil(t, resp, "the engine returns a placeholder response alongside the error")
+	assert.Equal(t, 0, resp.StatusCode(), "nothing was sent: no wire response exists")
+	assert.Equal(t, 0, g.snapshot().calls, "the server MUST NOT be reached")
+}
+
+// TestMultipart_ReplacesStreamBody_ClosesOldStream is the F-4 regression
+// (ERC3 QA report): SetBodyStream(io.Closer) combined with a multipart
+// setter leaves the user's stream displaced at build time — the multipart
+// representation wins over every other body (request.go body contract) —
+// and the engine MUST close the displaced stream exactly once (the
+// SetBodyStream ownership contract: once an attempt starts, close ownership
+// of reader passes to the engine; doc.go: "resource safety is a first
+// design goal"). The wire request itself is a normal multipart upload.
+func TestMultipart_ReplacesStreamBody_ClosesOldStream(t *testing.T) {
+	g := &mpCapture{}
+	srv := newTestServer(t, g.handle)
+	c := mpNewClient(t, srv)
+
+	trc := &trackingReadCloser{Reader: strings.NewReader("displaced stream body")}
+	resp, err := c.R().
+		SetBodyStream(trc).
+		SetFileFromReader("upload", "f4.txt", strings.NewReader("f4 part content")).
+		Post("/f4")
+	require.NoError(t, err, "the multipart upload itself is a valid request")
+	require.Equal(t, http.StatusOK, resp.StatusCode(), "server parsed the multipart stream")
+	assert.Equal(t, 1, g.snapshot().calls, "exactly one request crossed the wire")
+	require.Equal(t, int32(1), trc.closeCount.Load(),
+		"F-4: the displaced stream MUST be closed exactly once by the engine")
+
+	p, ok := mpFindPart(g.snapshot().parts, "upload")
+	require.True(t, ok, "the upload part is present")
+	assert.Equal(t, "f4 part content", string(p.body),
+		"the multipart body — not the displaced stream — is what crossed the wire")
+}
+
 // mpPanicReader is a user part Reader whose Read panics — the P2-5 probe
 // (L5 code-quality report P2-5): File.Reader/MultipartField.Reader are
 // arbitrary user code invoked by io.Copy on the multipart writer goroutine,

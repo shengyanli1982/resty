@@ -2,7 +2,6 @@ package resty
 
 import (
 	"io"
-	"net/http"
 	"net/url"
 )
 
@@ -45,29 +44,29 @@ func (r *Request) SetBody(v any) *Request {
 // not here; v is never type-inferred, so even []byte or string values are
 // JSON-encoded (the "force application/json" semantics).
 //
-// The Content-Type header is set to application/json when the user has not
-// set one explicitly AND when no explicit value is on record — a value
-// installed automatically by an earlier body setter (SetFormData*, or an
-// earlier SetJSONBody) is overwritten, so switching the body representation
-// in a chain keeps the declared type consistent with the actual encoding
-// (P2-6: SetFormData(...).SetJSONBody(v) sends JSON as JSON instead of
-// failing the encoder lookup under the stale form type). An explicit
-// SetHeader/AddHeader/SetHeaders("Content-Type", ...) always wins and is
-// never overwritten (provenance tracked via autoContentType). The header map
-// is lazily initialized on first use (roadmap §9.2).
+// The Content-Type is recorded as application/json when the user has not
+// set one explicitly — a value installed automatically by an earlier body
+// setter (SetFormData*, or an earlier SetJSONBody) is replaced, so
+// switching the body representation in a chain keeps the declared type
+// consistent with the actual encoding (P2-6: SetFormData(...).SetJSONBody(v)
+// sends JSON as JSON instead of failing the encoder lookup under the stale
+// form type). An explicit SetHeader/AddHeader/SetHeaders("Content-Type",
+// ...) always wins and is never overwritten (provenance tracked via the
+// pending autoContentType field). The value defers into that request-level
+// field — the header map is built at merge time — keeping the setter free
+// of the make(http.Header) allocation (C2, ERC3; roadmap §9.2).
 func (r *Request) SetJSONBody(v any) *Request {
 	r.bodyBytes, r.bodyStream, r.isBodyStream = nil, nil, false
 	r.body = v
 
-	if r.header == nil {
-		r.header = make(http.Header, 4)
-	}
 	// P2-6 precedence: no Content-Type yet → install the automatic JSON
 	// type; an automatic value from a previous body setter → replace it; an
-	// explicit user value (autoContentType clear) → leave it untouched.
-	if r.header.Get("Content-Type") == "" || r.autoContentType {
-		r.header.Set("Content-Type", "application/json")
-		r.autoContentType = true
+	// explicit user value → leave it untouched. A value in r.header is
+	// always explicit here (or engine-resolved, encodeBody's T-139
+	// write-back): the automatic one only ever lives in the pending field,
+	// so the empty-header check alone decides (C2).
+	if r.header.Get("Content-Type") == "" {
+		r.autoContentType = "application/json"
 	}
 	return r
 }
@@ -92,27 +91,25 @@ func (r *Request) SetFormData(data map[string]string) *Request {
 // SetFormData it bypasses the Codec registry (roadmap §9.16) and supports
 // multi-value keys.
 //
-// The bodyBytes are unconditionally urlencoded, so the Content-Type header
-// is set as well whenever no explicit user value is on record — including
+// The bodyBytes are unconditionally urlencoded, so the Content-Type is
+// recorded as well whenever no explicit user value is on record — including
 // overwriting an automatic value left by an earlier body setter, so
 // representation switches in a chain keep the declared type consistent with
 // the actual encoding (P2-6). An explicit SetHeader/AddHeader/
 // SetHeaders("Content-Type", ...) wins and is NOT overwritten: the user
 // deliberately declared a different type for the form-encoded bytes
-// (provenance tracked via autoContentType). The header map is lazily
-// initialized on first use (roadmap §9.2).
+// (provenance tracked via the pending autoContentType field). The value
+// defers into that request-level field — the header map is built at merge
+// time — mirroring SetJSONBody's allocation-free setter path (C2, ERC3;
+// roadmap §9.2).
 func (r *Request) SetFormDataFromValues(data url.Values) *Request {
 	r.body, r.bodyStream, r.isBodyStream = nil, nil, false
 	r.bodyBytes = []byte(data.Encode())
 
-	if r.header == nil {
-		r.header = make(http.Header, 4)
-	}
 	// P2-6 precedence: mirrors SetJSONBody — automatic values are replaced,
-	// explicit user values are left untouched.
-	if r.header.Get("Content-Type") == "" || r.autoContentType {
-		r.header.Set("Content-Type", "application/x-www-form-urlencoded")
-		r.autoContentType = true
+	// explicit user values are left untouched (C2: deferred pending field).
+	if r.header.Get("Content-Type") == "" {
+		r.autoContentType = "application/x-www-form-urlencoded"
 	}
 	return r
 }

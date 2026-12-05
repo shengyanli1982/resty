@@ -28,8 +28,11 @@ const Version = "1.0.0"
 // registration are not synchronized and MUST all complete before the first
 // request is issued; afterwards any number of goroutines may share the same
 // Client and the hot path reads configuration without locking (12-perf
-// §4.3). Close (added in M3-04) is the only runtime write, performed via the
-// atomic closed flag.
+// §4.3). A setter outside the hook spec §6.5.5 freeze table is undefined
+// once the freeze is in force: the table governs its listed entries only,
+// and A5 requires ALL configuration — listed or not — to complete during
+// construction. Close (added in M3-04) is the only runtime write, performed
+// via the atomic closed flag.
 //
 // The field set is complete through M3-04: on top of the M2 additions (hook
 // registries, retry behavior, transport decoration chain, build state and
@@ -574,7 +577,13 @@ func (c *Client) SetMetricsRecorder(r MetricsRecorder) *Client {
 // while the threshold is positive does the hook engine pay the time.Now()
 // timing cost on the dispatch path (12-perf §4.3). Per A7 the setter never
 // validates; the value is consumed as-is by the engine's threshold check.
+// The switch is construction-phase only: after the freeze the call is
+// rejected on the deferred error channel and does NOT take effect (hook
+// spec §6.4.2a "固化后只读", ERC3 F-3).
 func (c *Client) SetSlowHookThreshold(d time.Duration) *Client {
+	if c.rejectFrozenSetter("SetSlowHookThreshold", frozenReasonConfig) {
+		return c
+	}
 	c.slowHookThreshold = d
 	return c
 }

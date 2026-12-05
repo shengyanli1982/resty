@@ -918,6 +918,89 @@ func TestBeforeRequest_SetBodyReplacement_Reencoded(t *testing.T) {
 		assert.Nil(t, onErrorResp, "§4.3.2 nil-arg matrix: no HTTP response was received → HK-003 resp is nil")
 	})
 
+	// The F-1 family (ERC3 QA report): the subtests above only replace the
+	// body with a raw OBJECT (r.body != nil). SetBody([]byte/string) and
+	// SetFormData* instead land the bytes directly in bodyBytes with
+	// r.body == nil — the former r.body != nil guard around the post-HK-001
+	// re-check skipped those, so an over-limit replacement went straight to
+	// the wire. Every representation the hook can install MUST re-enter the
+	// request body limit (T-100, client.go SetRequestBodyLimit contract).
+	t.Run("raw bytes replacement exceeding the limit short-circuits", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		c := newTestClient(t, srv)
+		c.SetRequestBodyLimit(10)
+		c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+			// SetBody([]byte) stores the raw bytes verbatim: bodyBytes set,
+			// r.body == nil.
+			req.SetBody([]byte(strings.Repeat("x", 20)))
+			return nil
+		})
+		t.Cleanup(hcReleaseIdleConns)
+
+		// Raw string body (2 bytes) passes the FIRST limit check; only the
+		// post-HK-001 re-check can catch the raw-bytes replacement.
+		resp, err := c.R().SetBody("ab").Post("/")
+		require.Error(t, err, "F-1: a raw-bytes replacement MUST re-enter the body limit check")
+		assert.Contains(t, err.Error(), "exceeds limit 10")
+		require.NotNil(t, resp, "contract C-01: a placeholder Response accompanies the error")
+		assert.Nil(t, resp.RawResponse(), "nothing was ever sent")
+		assert.Equal(t, int32(0), hits.Load(), "the request MUST NOT reach the server")
+	})
+
+	t.Run("string replacement exceeding the limit short-circuits", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		c := newTestClient(t, srv)
+		c.SetRequestBodyLimit(10)
+		c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+			// SetBody(string) is the sibling raw-bytes branch.
+			req.SetBody(strings.Repeat("x", 20))
+			return nil
+		})
+		t.Cleanup(hcReleaseIdleConns)
+
+		resp, err := c.R().SetBody("ab").Post("/")
+		require.Error(t, err, "F-1: a string replacement MUST re-enter the body limit check")
+		assert.Contains(t, err.Error(), "exceeds limit 10")
+		require.NotNil(t, resp, "contract C-01: a placeholder Response accompanies the error")
+		assert.Nil(t, resp.RawResponse(), "nothing was ever sent")
+		assert.Equal(t, int32(0), hits.Load(), "the request MUST NOT reach the server")
+	})
+
+	t.Run("form replacement exceeding the limit short-circuits", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		c := newTestClient(t, srv)
+		c.SetRequestBodyLimit(10)
+		c.OnBeforeRequest(func(_ context.Context, req *Request) error {
+			// SetFormData encodes immediately into bodyBytes with
+			// r.body == nil — same guard-bypass shape as raw bytes.
+			req.SetFormData(map[string]string{"payload": strings.Repeat("x", 20)})
+			return nil
+		})
+		t.Cleanup(hcReleaseIdleConns)
+
+		resp, err := c.R().SetBody("ab").Post("/")
+		require.Error(t, err, "F-1: a form replacement MUST re-enter the body limit check")
+		assert.Contains(t, err.Error(), "exceeds limit 10")
+		require.NotNil(t, resp, "contract C-01: a placeholder Response accompanies the error")
+		assert.Nil(t, resp.RawResponse(), "nothing was ever sent")
+		assert.Equal(t, int32(0), hits.Load(), "the request MUST NOT reach the server")
+	})
+
 	t.Run("failing re-encode short-circuits with CodecError", func(t *testing.T) {
 		var hits atomic.Int32
 		srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {

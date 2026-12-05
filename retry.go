@@ -100,8 +100,11 @@ import (
 // keeping the zero-configuration hot path allocation-free (identical ctx
 // layering to the pre-retry baseline).
 //
-// A non-replayable streaming request body short-circuits before any attempt
-// when retries are enabled: isBodyStream && maxRetries > 0 returns
+// A non-replayable request body short-circuits before any attempt when
+// retries are enabled: isBodyStream (SetBodyStream contract) OR multipart
+// parts (isMultipart — the representation wins over every other body,
+// request.go body contract, even when a later non-stream body setter
+// cleared the flag) with maxRetries > 0 returns
 // ErrBodyStreamNoRetry alongside an empty Response (T-106/T-143, 12-perf
 // §7.1 escape hatch). Body replay across attempts relies on the pipeline's
 // one-time encoded r.bodyBytes plus the *bytes.Reader GetBody snapshot: the
@@ -119,8 +122,12 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 	}
 
 	// Streaming bodies are non-replayable: with retries enabled the request
-	// short-circuits before anything is sent (T-106/T-143).
-	if r.isBodyStream && maxRetries > 0 {
+	// short-circuits before anything is sent (T-106/T-143). Multipart parts
+	// carry the same fact even when a later non-stream body setter cleared
+	// the isBodyStream flag (F-2): the multipart representation still wins
+	// at build time (request.go body contract), so the request remains a
+	// non-replayable upload.
+	if (r.isBodyStream || r.isMultipart()) && maxRetries > 0 {
 		return newResponse(r, nil, nil, time.Time{}, ErrBodyStreamNoRetry), ErrBodyStreamNoRetry
 	}
 
@@ -314,6 +321,17 @@ func (c *Client) executeWithRetry(ctx context.Context, r *Request, runAttempt fu
 // wire) cancels immediately, as before the transfer existed.
 func releaseAttemptCancel(r *Request, resp *Response, cancelAttempt context.CancelFunc) {
 	if r.doNotParseResponse && resp != nil && resp.rawResponse != nil {
+		// C1 (ERC3 perf report §5): the held-cancel slice's structural
+		// maximum is two entries — the attempt cancel appended here and the
+		// total cancel execute's tail appends right after — so the first
+		// append pre-sizes cap 2 and the tail append reslices in place
+		// instead of growing (the former cap 0→1→2 growth cost one extra
+		// allocation per streaming request). Every retry exit calls this
+		// helper at most once per logical request, always on a final
+		// return, so a non-nil slice here keeps plain append semantics.
+		if resp.heldCancel == nil {
+			resp.heldCancel = make([]context.CancelFunc, 0, 2)
+		}
 		resp.heldCancel = append(resp.heldCancel, cancelAttempt)
 		return
 	}

@@ -438,6 +438,58 @@ func TestClient_ConfigSettersFrozenAfterBuild(t *testing.T) {
 	assert.ErrorIs(t, c.Build(), firstErr, "Build keeps returning the sticky error")
 }
 
+// TestClient_SetSlowHookThresholdFrozenAfterBuild is the ERC3 F-3 pin (QA
+// report §F-3): SetSlowHookThreshold is the third member of the 11-api §2.2
+// behavior escape-switch family, so the family contract (hook spec §6.4.2a
+// "固化后只读") requires the same Build freeze as its siblings
+// SetReverseResponseHooks/SetRetryConditionExhaustive — the hook engine reads
+// slowHookThreshold lock-free on the dispatch hot path (hook_engine.go:85
+// hookTimerStart), and a post-Build write would be a silent A5 data race.
+// After the freeze the call MUST record the sticky deferred error (c.err) +
+// logr.Error, MUST NOT take effect and MUST keep chaining; the next Do()
+// returns the recorded error.
+func TestClient_SetSlowHookThresholdFrozenAfterBuild(t *testing.T) {
+	m211ReleaseDefaultIdleConns(t)
+	var hits atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	sink := &m211LogSink{}
+	c := newTestClient(t, srv)
+	c.SetSlowHookThreshold(50 * time.Millisecond) // construction-phase baseline
+	c.logger = logr.New(sink)                      // direct field: the sink must count the rejection
+
+	// Freeze the configuration via the implicit Build on the first request.
+	resp, err := c.R().Get("/freeze")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode())
+	require.True(t, c.built, "the first request froze the configuration")
+	require.Equal(t, int32(1), hits.Load())
+
+	// Post-freeze call: rejected, sticky c.err recorded, value untouched,
+	// logged, chaining preserved — the §6.4.2a family contract.
+	assert.Same(t, c, c.SetSlowHookThreshold(time.Hour),
+		"a rejected setter MUST keep chaining (A7)")
+	require.Error(t, c.err, "§6.4.2a: post-Build SetSlowHookThreshold MUST record c.err")
+	assert.Equal(t, 50*time.Millisecond, c.slowHookThreshold,
+		"§6.4.2a: the rejected SetSlowHookThreshold MUST NOT rewrite the frozen value")
+	assert.Contains(t, c.err.Error(), "resty: SetSlowHookThreshold after Build has no effect",
+		"the rejection message keeps the resty: <setter> house style")
+	assert.Contains(t, c.err.Error(), "the client configuration is frozen",
+		"the reason clause matches the client.go config-setter family (P1-3)")
+	assert.GreaterOrEqual(t, sink.countErrors(), 1,
+		"§6.1.3: the rejection MUST be logged via logr.Error")
+
+	// The next request returns the sticky deferred error and never hits the
+	// server (§6.5.5: "在下次 Do() 返回该 error", T-17).
+	_, err2 := c.R().Get("/after-freeze")
+	assert.ErrorIs(t, err2, c.err, "the next Do() returns the recorded error")
+	assert.Equal(t, int32(1), hits.Load(), "no request reaches the server after the rejection")
+}
+
 // TestClient_New_PrivateTransportClone is the P2-11 pin (L5 spec-review
 // P2-11, hook spec CFG-002 "调优克隆"): every New() client owns a PRIVATE
 // clone of http.DefaultTransport as its chain base — two clients never share
