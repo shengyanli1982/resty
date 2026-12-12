@@ -1,5 +1,7 @@
 # resty
 
+[![DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/shengyanli1982/resty)
+
 A minimal, resource-safe HTTP client for Go — the unified HTTP layer for the shengyanli1982 ecosystem.
 
 resty wraps `net/http` with a chainable API, engine-managed resource cleanup, retries with replayable bodies, and eleven typed extension points. It never pools `Request`/`Response` objects, never decodes silently, and charges zero dispatch overhead when you register no hooks. The only runtime dependency of the core package is [logr](https://github.com/go-logr/logr).
