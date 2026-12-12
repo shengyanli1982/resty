@@ -1,0 +1,29 @@
+# golangci-lint configuration - v2 schema (requires golangci-lint v2, as used in CI).
+#
+# Policy (docs/design/20-development-roadmap.md sec 2.1/2.4):
+# Start with the minimal base rule set only. Stricter linters are intentionally
+# NOT enabled to avoid false-positive noise in early milestones; they may be
+# added incrementally later ("do not aim for a perfect setup in one step").
+#
+# NOTE: in golangci-lint v2 the former "gosimple" checks are merged into
+# "staticcheck", so the required set govet/errcheck/staticcheck/unused/gosimple
+# maps exactly to the four linters enabled below.
+
+version: "2"
+
+linters:
+  # Disable all defaults, then enable only the base rule set.
+  default: none
+  enable:
+    - errcheck      # unchecked errors
+    - govet         # suspicious constructs (go vet passes)
+    - staticcheck   # staticcheck rules (includes former gosimple)
+    - unused        # unused constants/variables/functions/types
+
+# Formatters (separate section in the v2 schema): gofmt is the Go ecosystem
+# compliance baseline, not a "stricter linter" — enabling it does not conflict
+# with the minimal-rule-set policy above (ERC4 P1-1/P2-1: formatting drift
+# reached HEAD twice while no formatter gate existed in lint/CI).
+formatters:
+  enable:
+    - gofmt         # gofmt compliance gate for `golangci-lint run`
