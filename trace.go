@@ -66,7 +66,7 @@ type clientTrace struct {
 	connectDoneAt  atomic.Int64 // ConnectDone
 	tlsStartAt     atomic.Int64 // TLSHandshakeStart
 	tlsDoneAt      atomic.Int64 // TLSHandshakeDone
-	wroteHeadersAt atomic.Int64 // WroteHeaders: marks the write phase complete
+	wroteHeadersAt atomic.Int64 // WroteHeaders: marks the write phase complete; collected for future use, not consumed by snapshot (13-obs §4.4)
 	wroteRequestAt atomic.Int64 // WroteRequest: TTFB baseline
 	ttfbAt         atomic.Int64 // GotFirstResponseByte
 
