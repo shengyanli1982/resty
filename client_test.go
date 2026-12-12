@@ -350,7 +350,7 @@ func TestCovClient_ConvenienceVerbs(t *testing.T) {
 // closure (L5 recheck report #4 NOT-CLOSED → fix_actions ①/②; hook spec
 // §6.5.5 — SetTimeout is a CFG-002 member named at spec L648/L1028 — plus
 // §6.6 for CFG-001/CFG-003 and §6.4.2a for the two escape switches): after
-// the Build freeze, calling ANY of the seven client.go configuration setters
+// the Build freeze, calling ANY of the eight client.go configuration setters
 // MUST record the sticky deferred error (c.err) + logr.Error, MUST NOT take
 // effect, MUST NOT panic and MUST NOT be silently ignored; the next Do()
 // returns the recorded error. Mirrors TestTransport_SettersFrozenAfterBuild
@@ -460,7 +460,7 @@ func TestClient_SetSlowHookThresholdFrozenAfterBuild(t *testing.T) {
 	sink := &m211LogSink{}
 	c := newTestClient(t, srv)
 	c.SetSlowHookThreshold(50 * time.Millisecond) // construction-phase baseline
-	c.logger = logr.New(sink)                      // direct field: the sink must count the rejection
+	c.logger = logr.New(sink)                     // direct field: the sink must count the rejection
 
 	// Freeze the configuration via the implicit Build on the first request.
 	resp, err := c.R().Get("/freeze")

@@ -485,46 +485,46 @@ func (r *Request) execute(method, url string) (*Response, error) {
 			return newResponse(r, nil, nil, time.Time{}, err), err
 		}
 
-	// === Body buffering ===
-	// Single cleanup point (12-perf §3.1, contract C-08): the cleanup defer
-	// is registered here — after the body is buffered, at the first point
-	// where the remaining-body state is known. No exit path exists between
-	// the RoundTrip error return above (net/http has already closed that
-	// body) and this point, so every subsequent exit of this attempt stays
-	// covered. Streaming mode (SetDoNotParseResponse) transfers close
-	// responsibility to the caller via RawBody and MUST NOT close here
-	// (04-conv F08, roadmap §9.9); on a retry the loop performs the only
-	// drain instead.
-	// (M3-05 note: the active-requests gauge does NOT join this per-attempt
-	// cleanup defer — it decrements exactly once per logical request on the
-	// execute-level defer, so retries and the defer-less streaming mode can
-	// never unpair the +1/-1, T-173.)
-	var body []byte
-	var truncated bool
-	if !r.doNotParseResponse {
-		body, truncated, err = bufferResponseBodyTruncated(rawResp, c.responseBodyLimit)
-		if err != nil {
-			// Read failure: drain synchronously BEFORE the return value is
-			// built, so cleanup still precedes notification (12-perf §3.1)
-			// and the connection stays reusable.
-			drainAndClose(rawResp.Body)
-			return newResponse(r, rawResp, nil, receivedAt, err), err
+		// === Body buffering ===
+		// Single cleanup point (12-perf §3.1, contract C-08): the cleanup defer
+		// is registered here — after the body is buffered, at the first point
+		// where the remaining-body state is known. No exit path exists between
+		// the RoundTrip error return above (net/http has already closed that
+		// body) and this point, so every subsequent exit of this attempt stays
+		// covered. Streaming mode (SetDoNotParseResponse) transfers close
+		// responsibility to the caller via RawBody and MUST NOT close here
+		// (04-conv F08, roadmap §9.9); on a retry the loop performs the only
+		// drain instead.
+		// (M3-05 note: the active-requests gauge does NOT join this per-attempt
+		// cleanup defer — it decrements exactly once per logical request on the
+		// execute-level defer, so retries and the defer-less streaming mode can
+		// never unpair the +1/-1, T-173.)
+		var body []byte
+		var truncated bool
+		if !r.doNotParseResponse {
+			body, truncated, err = bufferResponseBodyTruncated(rawResp, c.responseBodyLimit)
+			if err != nil {
+				// Read failure: drain synchronously BEFORE the return value is
+				// built, so cleanup still precedes notification (12-perf §3.1)
+				// and the connection stays reusable.
+				drainAndClose(rawResp.Body)
+				return newResponse(r, rawResp, nil, receivedAt, err), err
+			}
+			if truncated {
+				// The truncation probe read limit+1 bytes, so the source body
+				// still carries a remainder — drain conservatively.
+				defer drainAndClose(rawResp.Body)
+			} else {
+				// Success without truncation: ReadFrom returned on EOF, so the
+				// source is fully exhausted (CL>0 read to EOF, chunked EOF, or
+				// CL==0 NoBody). A bare Close skips the io.CopyN LimitReader
+				// allocation a zero-byte drain would make — one heap allocation
+				// less per request (the closure form does not escape). Connection
+				// reuse is unaffected: the body ended on EOF, exactly the state
+				// net/http pools connections in.
+				defer func() { _ = rawResp.Body.Close() }()
+			}
 		}
-		if truncated {
-			// The truncation probe read limit+1 bytes, so the source body
-			// still carries a remainder — drain conservatively.
-			defer drainAndClose(rawResp.Body)
-		} else {
-			// Success without truncation: ReadFrom returned on EOF, so the
-			// source is fully exhausted (CL>0 read to EOF, chunked EOF, or
-			// CL==0 NoBody). A bare Close skips the io.CopyN LimitReader
-			// allocation a zero-byte drain would make — one heap allocation
-			// less per request (the closure form does not escape). Connection
-			// reuse is unaffected: the body ended on EOF, exactly the state
-			// net/http pools connections in.
-			defer func() { _ = rawResp.Body.Close() }()
-		}
-	}
 
 		// The Response is constructed before HK-002 so the hooks observe the
 		// buffered body (hook spec §5.1.2 step 11); its err slot is still

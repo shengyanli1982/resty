@@ -22,7 +22,7 @@ type TraceInfo struct {
 	DNSLookup    time.Duration // DNS resolution time (DNSStart → DNSDone)
 	TCPConnect   time.Duration // TCP connection time (ConnectStart → ConnectDone)
 	TLSHandshake time.Duration // TLS handshake time (TLSHandshakeStart → TLSHandshakeDone)
-	Server       time.Duration // server processing time (TTFB − client write; simplified model, 13-obs §4.4)
+	Server       time.Duration // server processing time (simplified model: Server == TTFB; 13-obs §4.4)
 	TTFB         time.Duration // time to first byte (GotFirstResponseByte − WroteRequest)
 	Total        time.Duration // total time (GetConn → body close)
 

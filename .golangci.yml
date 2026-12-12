@@ -19,3 +19,11 @@ linters:
     - govet         # suspicious constructs (go vet passes)
     - staticcheck   # staticcheck rules (includes former gosimple)
     - unused        # unused constants/variables/functions/types
+
+# Formatters (separate section in the v2 schema): gofmt is the Go ecosystem
+# compliance baseline, not a "stricter linter" — enabling it does not conflict
+# with the minimal-rule-set policy above (ERC4 P1-1/P2-1: formatting drift
+# reached HEAD twice while no formatter gate existed in lint/CI).
+formatters:
+  enable:
+    - gofmt         # gofmt compliance gate for `golangci-lint run`
