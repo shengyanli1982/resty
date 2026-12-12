@@ -6,11 +6,11 @@ resty wraps `net/http` with a chainable API, engine-managed resource cleanup, re
 
 ## Features
 
-- **Resource-safe by design** — the engine buffers and closes every response body at a single defer point (drain up to 256 KiB, then close) on success, error, panic, and cancellation paths alike; retries drain the previous body before the next attempt so connections stay reusable. `Client.Close()` releases idle connections and their goroutines (verified with goleak).
+- **Resource-safe by design** — the engine buffers and closes every response body at a single defer point (a ≤256 KiB drain covers any unread remainder, e.g. after `SetResponseBodyLimit` truncation or a mid-read failure) on success, error, panic, and cancellation paths alike; retries drain the previous body before the next attempt so connections stay reusable. `Client.Close()` releases idle connections and their goroutines (verified with goleak).
 - **Zero hooks, zero overhead** — hook dispatch takes a literal `len(hooks) == 0` fast path: no closures, no defers, no allocations when nothing is registered. What you don't use, you don't pay for.
-- **11 hook extension points** — typed hooks HK-001…HK-011 (before-request, after-response, error, retry condition, on-retry, panic, transport wrapping, request encoder, response decoder, raw-request, after-decode). Each is an independent function type registered at construction time and read-only at runtime — no big-interface boilerplate.
+- **11 hook extension points** — typed hooks HK-001…HK-011 (before-request, after-response, error, retry condition, on-retry, panic, transport wrapping, request encoder, response decoder, raw-request, after-decode). Each is a small typed surface — function types for the nine hooks, the `Encoder`/`Decoder` interfaces for the two codec points — registered at construction time and read-only at runtime; no big-interface boilerplate.
 - **Codec registry** — JSON is built in; any other Content-Type is served by `Encoder`/`Decoder` registries with strict MIME routing. There is no silent fallback: an unmatched Content-Type short-circuits with a `*CodecError` instead of pretending to decode.
-- **Retries & backoff** — retry conditions (OR semantics), built-in fixed / exponential / jitter backoff, `Retry-After` respected on 429/503, replayable request bodies, pre-retry body drain, and a three-layer timeout budget (total / per-attempt / backoff cap).
+- **Retries & backoff** — retry conditions (OR semantics), built-in fixed / exponential / jitter backoff, `Retry-After` honored whenever the server sends it, replayable request bodies, pre-retry body drain, and a three-layer timeout budget (total / per-attempt / backoff cap).
 - **TraceInfo** — opt-in `net/http/httptrace` phase timing (DNS / TCP / TLS / server / TTFB / total) returned as an immutable value snapshot; zero allocation when disabled.
 - **Prometheus & ecosystem** — a zero-dependency `MetricsRecorder` interface in core, a Prometheus adapter in the separate `contrib/restyprom` module, and first-class integration patterns for [gs](https://github.com/shengyanli1982/gs) (graceful shutdown) and [karta](https://github.com/shengyanli1982/karta) (batch concurrency).
 
@@ -149,7 +149,7 @@ If the response Content-Type has no registered decoder, the request fails fast w
 
 ### Retries & backoff
 
-`SetRetryCount(3)` grants up to three retries (four attempts in total). Conditions registered via `AddRetryCondition` (HK-004) are OR-combined with short-circuit evaluation; attempts are 1-based; `OnRetry` (HK-005) observes each retry before the backoff wait.
+`SetRetryCount(3)` grants up to three retries (four attempts in total). Conditions registered via `AddRetryCondition` (HK-004) are OR-combined with short-circuit evaluation; attempts are 1-based; `OnRetry` (HK-005) observes each retry after the backoff wait completes, just before the next attempt.
 
 ```go
 client := resty.New().
@@ -167,9 +167,9 @@ resp, err := client.R().Get("/flaky")
 Backoff options:
 
 - Built-in strategies: `resty.FixedBackoff(interval)`, `resty.ExponentialBackoff(base, max)`, `resty.JitterBackoff(base, max, ratio)`; or inject any `BackoffFunc` via `SetBackoffFunc`. Default waits are configured with `SetRetryWaitTime` / `SetRetryMaxWaitTime`.
-- A server-provided `Retry-After` header (429/503, seconds or HTTP-date) takes precedence as `max(retryAfter, backoff)`, capped by the retry timeout.
+- A server-provided `Retry-After` header (seconds or HTTP-date, honored on any response status) takes precedence as `max(retryAfter, backoff)`, capped by the retry timeout.
 - The timeout budget has three layers: `SetTotalTimeout` wraps the whole logical request including all retries; `SetTimeout` bounds each attempt with a fresh child context; `SetRetryTimeout` caps a single backoff wait.
-- Retries are safe by construction: the previous response body is drained (256 KiB cap, aligned with stdlib) and closed before the next attempt, and request bodies are made replayable — buffering happens only when retries are enabled (see [Resource ownership](#resource-ownership) for the `SetBodyStream` escape hatch).
+- Retries are safe by construction: the previous response body is drained (256 KiB cap, aligned with stdlib) and closed before the next attempt, and request bodies are made replayable — a structured body is encoded once into an in-memory buffer and every attempt replays byte-identical bytes through `GetBody` (see [Resource ownership](#resource-ownership) for the `SetBodyStream` escape hatch).
 - `SetRetryConditionExhaustive(true)` switches condition evaluation from OR short-circuit to exhaustive (all conditions run, for audit scenarios).
 
 ### TraceInfo
@@ -332,26 +332,26 @@ Simple GET (`GET /ping` + full response body read):
 
 | Client | ns/op | B/op | allocs/op |
 |--------|-------:|------:|----------:|
-| bare stdlib (`net/http`) | 30.10µs | 4.006KiB | 48 |
-| **resty (this repo)** | **30.88µs** | **4.823KiB** | **53** |
-| go-resty v3.0.0-rc.4 (`resty.dev/v3`) | 33.40µs | 6.309KiB | 70 |
-| req v3.61.0 (`github.com/imroc/req/v3`) | 37.84µs | 11.39KiB | 97 |
+| bare stdlib (`net/http`) | 32.72µs | 4.025KiB | 50 |
+| **resty (this repo)** | **32.54µs** | **4.827KiB** | **53** |
+| go-resty v3.0.0-rc.4 (`resty.dev/v3`) | 35.07µs | 6.331KiB | 72 |
+| req v3.61.0 (`github.com/imroc/req/v3`) | 40.26µs | 11.41KiB | 99 |
 
 POST + JSON encode:
 
 | Client | ns/op | B/op | allocs/op |
 |--------|-------:|------:|----------:|
-| bare stdlib (`net/http`) | 32.43µs | 5.508KiB | 61 |
-| **resty (this repo)** | **33.97µs** | **7.393KiB** | **70** |
-| go-resty v3.0.0-rc.4 (`resty.dev/v3`) | 35.90µs | 7.148KiB | 78 |
-| req v3.61.0 (`github.com/imroc/req/v3`) | 41.69µs | 13.87KiB | 116 |
+| bare stdlib (`net/http`) | 35.52µs | 5.521KiB | 63 |
+| **resty (this repo)** | **35.23µs** | **6.897KiB** | **66** |
+| go-resty v3.0.0-rc.4 (`resty.dev/v3`) | 37.85µs | 7.166KiB | 80 |
+| req v3.61.0 (`github.com/imroc/req/v3`) | 44.55µs | 13.90KiB | 118 |
 
 Highlights (benchstat, n=10 per benchmark, `-benchmem -count=10 -benchtime=2s`):
 
-- Simple-GET allocs/op: **−24.3% vs go-resty v3** (70 → 53) and **−45.4% vs req v3** (97 → 53), both at p=0.000. resty also wins ns/op and B/op on both scenarios against both competitors — with one exception recorded as-is: POST B/op is 3.4% higher than go-resty v3 (7.393KiB vs 7.148KiB).
-- Overhead over bare stdlib is +5 allocs/op on GET (the `*Request`/`*Response` envelopes and body buffering) and +9 on POST (plus the JSON encode path). With zero hooks registered, hook dispatch itself costs literally zero.
-- Measurement environment: Windows 10 amd64, Go 1.26.11, Intel Core i5-12400F (GOMAXPROCS=12). Absolute-value caveat: the bare-stdlib baseline on this Windows + Go 1.26 machine (48 allocs on GET) sits far above older Linux-based research estimates; all four clients share this inflated platform baseline, so the relative conclusions are unaffected.
-- Reproduction harness: `integration/bench` (build tag `bench_compare`), run with `go test -tags bench_compare -run='^$' -bench=. -benchmem -count=10 -benchtime=2s` and analyzed with `benchstat`.
+- Simple-GET allocs/op: **−26.4% vs go-resty v3** (72 → 53) and **−46.5% vs req v3** (99 → 53); POST+JSON: **−17.5% vs go-resty v3** (80 → 66) and **−44.1% vs req v3** (118 → 66). Every allocs/op value is deterministic — identical across all 10 runs of every benchmark — and resty also wins ns/op and B/op on both scenarios against both competitors.
+- Overhead over bare stdlib is +3 allocs/op on GET (the `*Request`/`*Response` envelopes and the joined URL string) and +3 on POST: the JSON encode path adds the same +13 allocs/op for resty as for a hand-rolled `json.Marshal` + `http.Post`. With zero hooks registered, hook dispatch itself costs literally zero.
+- Measurement environment: Windows 10 amd64, Go 1.26.11, Intel Core i5-12400F (GOMAXPROCS=12). Absolute-value caveat: the bare-stdlib baseline on this Windows + Go 1.26 machine (50 allocs on GET) sits far above older Linux-based research estimates; all four clients share this inflated platform baseline, so the relative conclusions are unaffected.
+- Reproduction harness: `integration/bench` (build tag `bench_compare`), run from the `integration` module with `go test -tags bench_compare -run='^$' -bench=. -benchmem -count=10 -benchtime=2s ./bench` and analyzed with `benchstat`.
 
 ## Resource ownership
 
@@ -365,7 +365,7 @@ Highlights (benchstat, n=10 per benchmark, `-benchmem -count=10 -benchtime=2s`):
 
 Two related facts worth knowing:
 
-- With retries enabled, a replayable request body **is fully buffered in memory** — but only when retries are on and only for plain readers; `SetBodyStream` is the escape hatch for large bodies.
+- A structured request body (struct/map/form) **is fully buffered in memory** when the engine encodes it — retries or not — and `GetBody` replays those bytes on every attempt; `SetBodyStream` and multipart bodies are the non-buffered escape hatches for large or one-shot payloads.
 - `Client.Close()` is idempotent, never force-aborts in-flight requests (that is the context's job), and post-`Close` requests fail fast with `resty.ErrClientClosed`.
 
 ## Optimization tips
@@ -386,7 +386,7 @@ User-side recommendations from the performance & resource-safety specification:
 4. **Stream large downloads with `SetDoNotParseResponse(true)`.** Avoids buffering O(body) memory — and remember you own the close (see [Resource ownership](#resource-ownership)).
 5. **Set `GOMEMLIMIT` in production (Go 1.19+).** The soft memory limit makes the GC pace itself up as you approach the ceiling instead of OOMing.
 6. **Process-wide GC knobs are the host's privilege.** resty never calls `debug.SetGCPercent` or `debug.SetMemoryLimit` — your application owns those decisions, and the library will not override them.
-7. **At high QPS, derive per-caller clients with `Client.Clone()`.** A clone shares the underlying `*http.Client` (one connection pool) while keeping hook/codec configuration independent, and its lifecycle is separate from the parent's.
+7. **At high QPS, derive per-caller clients with `Client.Clone()`.** A clone gets its own `*http.Client` while sharing the parent's underlying `*http.Transport` — one connection pool — and keeps hook/codec configuration fully independent. Open/closed state is separate too, but note that either client's `Close()` sweeps the shared pool's idle connections; the survivor transparently re-dials on its next request.
 
 ## Versioning
 
