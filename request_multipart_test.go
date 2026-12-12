@@ -37,18 +37,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// mpTempDir is the scratch directory for multipart fixtures. The 10MB
-// T-182 payload MUST stay outside the repository (task card:
-// B:\Temp\opencode\).
-const mpTempDir = `B:\Temp\opencode`
-
-// mpWriteTempFile writes a fixture file under mpTempDir and registers its
-// removal with t.Cleanup.
+// mpWriteTempFile writes a fixture file under the per-test temporary
+// directory (t.TempDir), which lives outside the repository and is cleaned
+// up automatically by the testing framework: the 10MB T-182 payload MUST
+// stay outside the repository (task card). t.TempDir returns the same
+// directory for every call within one test, so multiple fixture files do
+// not collide.
 func mpWriteTempFile(t *testing.T, name string, content []byte) string {
 	t.Helper()
-	p := filepath.Join(mpTempDir, name)
+	p := filepath.Join(t.TempDir(), name)
 	require.NoError(t, os.WriteFile(p, content, 0o600))
-	t.Cleanup(func() { _ = os.Remove(p) })
 	return p
 }
 
@@ -310,7 +308,8 @@ func TestMultipart_SetMultipartField_CustomContentType(t *testing.T) {
 // show >=10MB of TotalAlloc). The server side counts through io.Discard so
 // it allocates nothing proportional either, and the whole measured delta
 // belongs to the client path. The 10MB fixture lives outside the repository
-// (task card: B:\Temp\opencode\).
+// in the per-test temporary directory (task card; t.TempDir is cleaned up
+// automatically by the testing framework).
 func TestMultipart_LargeFile_NoOOM(t *testing.T) {
 	const bigSize = 10 << 20 // 10MB per the T-182 case table
 	path := mpWriteTempFile(t, "mp_t182_big.bin", bytes.Repeat([]byte{'x'}, bigSize))
